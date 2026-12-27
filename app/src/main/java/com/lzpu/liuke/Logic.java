@@ -46,8 +46,10 @@ public final class Logic {
         return new String[]{xnm, xqm, label, "3".equals(xqm) ? "秋" : "春"};
     }
 
-    /** 默认第 1 周周一：秋季为 9 月第一个周一，春季为 3 月第一个周一。 */
+    /** 已校准的学期按校历起算，其他学期仍可手动设定第 1 周。 */
     public static Calendar defaultWeek1(String xnm, String xqm) {
+        // 2026-12-21 到 12-27 是第 17 周，故第 1 周从 8 月 31 日起算。
+        if ("2026".equals(xnm) && "3".equals(xqm)) return parseDate("2026-08-31");
         Calendar c = Calendar.getInstance();
         c.clear();
         if ("3".equals(xqm)) {
@@ -94,7 +96,7 @@ public final class Logic {
         return (int) Math.round((y.getTimeInMillis() - x.getTimeInMillis()) / 86400000.0);
     }
 
-    private static Calendar startOfDay(Calendar c) {
+    static Calendar startOfDay(Calendar c) {
         Calendar n = (Calendar) c.clone();
         n.set(Calendar.HOUR_OF_DAY, 0);
         n.set(Calendar.MINUTE, 0);
@@ -126,6 +128,12 @@ public final class Logic {
         int d = daysBetween(week1, day);
         if (d < 0) return 1;
         return d / 7 + 1;
+    }
+
+    /** 0 表示不在教学周内，避免假期把首周或末周误标成今天。 */
+    public static int teachingWeek(Calendar start, Calendar date, int limit) {
+        int days = daysBetween(start, date);
+        return days < 0 || days >= 7 * limit ? 0 : days / 7 + 1;
     }
 
     public static Calendar mondayOf(Calendar week1, int week) {
@@ -189,13 +197,13 @@ public final class Logic {
         public int startMin, endMin;
     }
 
-    public static NextInfo nextClass(List<PortalClient.Course> all, Calendar week1, Calendar now) {
+    public static NextInfo nextClass(List<PortalClient.Course> all, Calendar week1, Calendar now, int limit) {
         int nowMin = now.get(Calendar.HOUR_OF_DAY) * 60 + now.get(Calendar.MINUTE);
         NextInfo current = null, next = null;
         for (int off = 0; off <= 7; off++) {
             Calendar day = addDays(now, off);
-            int w = weekOf(week1, day);
-            if (w > 60) continue;
+            int w = teachingWeek(week1, day, limit);
+            if (w == 0) continue;
             int dow = dayOfWeek(day);
             for (PortalClient.Course c : all) {
                 if (c.day != dow) continue;
@@ -274,7 +282,10 @@ public final class Logic {
     public static boolean examPast(PortalClient.Exam e, Calendar today) {
         Calendar d = parseDate(e.date);
         if (d == null) return false;
-        return daysBetween(startOfDay(today), d) < 0;
+        int days = daysBetween(today, d);
+        if (days != 0) return days < 0;
+        int end = minutes(e.end);
+        return end >= 0 && today.get(Calendar.HOUR_OF_DAY) * 60 + today.get(Calendar.MINUTE) >= end;
     }
 
     public static void sortExams(List<PortalClient.Exam> list, final boolean ascending) {

@@ -17,6 +17,7 @@ import org.json.JSONObject;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.List;
 
 import javax.crypto.Cipher;
@@ -75,7 +76,32 @@ public class Store extends SQLiteOpenHelper {
         prefs.edit().remove("username").remove("enc_password").apply();
     }
 
-    /** 登录成功后仅在本机加密保存教务会话 Cookie，不保存学号和密码。 */
+    /** 姓名与学号用于“我的”，与登录表单、密码分开存放。 */
+    public String studentNumber() {
+        String saved = prefs.getString("enc_student_no", "");
+        return saved.isEmpty() ? "" : PortalClient.studentNumber(decrypt(saved));
+    }
+
+    public void saveStudentProfile(String studentName, String studentNo) {
+        String number = PortalClient.studentNumber(studentNo);
+        String old = studentNumber();
+        SharedPreferences.Editor change = prefs.edit();
+        if (!number.isEmpty() && !number.equals(old)) {
+            change.putString("enc_student_no", encrypt(number));
+            if (studentName.isEmpty()) change.remove("name");
+        }
+        if (!studentName.isEmpty()) {
+            if (number.isEmpty() && !studentName.equals(prefStr("name", ""))) change.remove("enc_student_no");
+            change.putString("name", studentName);
+        }
+        change.apply();
+    }
+
+    public void clearStudentProfile() {
+        prefs.edit().remove("enc_student_no").remove("name").apply();
+    }
+
+    /** 登录成功后在本机加密保存教务会话。 */
     public void saveCookies(String cookies) {
         prefs.edit().putString("enc_cookies", encrypt(cookies)).apply();
     }
@@ -95,7 +121,7 @@ public class Store extends SQLiteOpenHelper {
     }
 
     public void clearCookies() {
-        prefs.edit().remove("enc_cookies").apply();
+        prefs.edit().remove("enc_cookies").remove("enc_student_no").remove("name").apply();
     }
 
     public boolean prefBool(String key, boolean def) { return prefs.getBoolean(key, def); }
@@ -156,6 +182,36 @@ public class Store extends SQLiteOpenHelper {
             Log.w("LiuKe", "decrypt failed", e);
             return "";
         }
+    }
+
+    // 主界面与桌面组件使用同一个学期起点。旧版保存过错误的默认值，只迁移一次。
+    public Calendar semesterStart(String[] term) {
+        String key = "week1_" + term[2];
+        String saved = prefStr(key, "");
+        if ("2026-2027-1".equals(term[2]) && !prefBool("calendar_2026_autumn_v2", false)) {
+            SharedPreferences.Editor change = prefs.edit();
+            if ("2026-09-07".equals(saved)) {
+                saved = Logic.fmtDate(Logic.defaultWeek1(term[0], term[1]));
+                change.putString(key, saved);
+            }
+            change.putBoolean("calendar_2026_autumn_v2", true).apply();
+        }
+        Calendar first = Logic.parseDate(saved);
+        return first == null ? Logic.defaultWeek1(term[0], term[1]) : first;
+    }
+
+    public int semesterLength(String term, Calendar start) {
+        int manual = (int) prefLong("term_weeks_" + term, 0);
+        if (manual > 0 && manual <= 30) return manual;
+        int length = 20;
+        for (PortalClient.Course c : loadCourses(term)) {
+            for (int n : c.weeks) if (n <= 30) length = Math.max(length, n);
+        }
+        for (PortalClient.Exam e : loadExams(term)) {
+            Calendar date = Logic.parseDate(e.date);
+            if (date != null) length = Math.max(length, Logic.teachingWeek(start, date, 30));
+        }
+        return length;
     }
 
     // ---------- 课程 ----------

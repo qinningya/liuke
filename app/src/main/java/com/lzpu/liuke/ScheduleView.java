@@ -16,14 +16,12 @@ import android.view.ViewConfiguration;
 import java.util.ArrayList;
 import java.util.List;
 
-/** 柳课自绘周课表：7×12 一屏、节次时间轴、今日列与“现在线”、自适应字号课程块、考试块、左右滑动切周。 */
+/** 柳课自绘周课表：7×12 一屏、节次时间轴、今日列与“现在线”、自适应字号课程块、考试块、双指缩放。 */
 public class ScheduleView extends View {
     public interface Listener {
         void onCourseTap(PortalClient.Course c);
 
         void onExamTap(Logic.ExamSlot slot);
-
-        void onWeekSwipe(int delta);
     }
 
     private static class Block {
@@ -34,6 +32,7 @@ public class ScheduleView extends View {
 
     private List<PortalClient.Course> courses = new ArrayList<>();
     private List<Logic.ExamSlot> exams = new ArrayList<>();
+    private boolean compact;
     private boolean showTeacher = true, showExam = true, currentWeek = true;
     private int todayDay = 0; // 1..7，0 表示本周无今日
     private int nowMin = -1;
@@ -126,8 +125,17 @@ public class ScheduleView extends View {
         invalidate();
     }
 
+    boolean isZoomed() {
+        return zoom > 1.01f;
+    }
+
     public void setListener(Listener l) {
         this.listener = l;
+    }
+
+    public void setCompact(boolean compact) {
+        this.compact = compact;
+        invalidate();
     }
 
     public void setData(List<PortalClient.Course> courses, List<Logic.ExamSlot> exams,
@@ -155,11 +163,13 @@ public class ScheduleView extends View {
         Context ctx = getContext();
         float sp = getResources().getDisplayMetrics().scaledDensity;
 
-        float left = Theme.dp(ctx, 40);
         float headH = Theme.dp(ctx, 42);
-        float bottom = Theme.dp(ctx, 2);
-        float colW = (w - left) / 7f;
+        // 给最后一节下方的 21:40 留出半个标签和底部间距。
+        boolean inlineEnd = compact && h - headH < Theme.dp(ctx, 12 * 21 + 11);
+        float bottom = Theme.dp(ctx, compact && !inlineEnd ? 11 : 2);
         float rowH = (h - headH - bottom) / 12f;
+        float left = Theme.dp(ctx, compact ? (inlineEnd ? 68 : 34) : 40);
+        float colW = (w - left) / 7f;
         blocks.clear();
 
         Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -213,8 +223,9 @@ public class ScheduleView extends View {
             }
             for (int i = 0; i <= 12; i++) {
                 float y = headH + i * rowH;
-                boolean sep = (i == 4 || i == 9);
-                p.setColor(sep ? Theme.ink3 : Theme.line);
+                boolean sep = (i == (compact ? 5 : 4) || i == 9);
+                int color = sep ? Theme.ink3 : Theme.line;
+                p.setColor(compact ? Theme.withAlpha(color, 140) : color);
                 p.setStrokeWidth(sep ? Theme.dp(ctx, 1f) : Math.max(1f, Theme.dp(ctx, 0.6f)));
                 canvas.drawLine(left, y, w, y, p);
             }
@@ -371,6 +382,37 @@ public class ScheduleView extends View {
         tp.setTextAlign(Paint.Align.RIGHT);
         for (int i = 0; i < 12; i++) {
             float top = headH + i * rowH;
+            if (compact) {
+                boolean active = currentWeek && nowMin >= Logic.bellStartMin(i + 1)
+                        && nowMin < Logic.bellEndMin(i + 1);
+                tp.setColor(active ? Theme.accentInk : Theme.ink2);
+                tp.setFakeBoldText(active);
+                tp.setTextAlign(Paint.Align.CENTER);
+                boolean dismissal = i == 4 || i == 8 || i == 11; // 午、晚、夜间放学
+                boolean afterBreak = i == 5 || i == 9;
+                float slot = inlineEnd ? left / 2f : left;
+                float size = Math.min(Math.min(sp * 9f, slot * 0.28f), Math.max(1f, rowH * (inlineEnd ? 0.72f : 0.42f)));
+                tp.setTextSize(size);
+                float center = top + rowH / 2f;
+                float shift = inlineEnd ? 0 : rowH * 0.14f;
+                float startY = center + (dismissal ? -shift : afterBreak ? shift : 0);
+                float startX = inlineEnd && dismissal ? slot / 2f : left / 2f;
+                canvas.drawText(Logic.BELL[i][0], startX, startY - (tp.ascent() + tp.descent()) / 2f, tp);
+                if (dismissal) {
+                    float endY = inlineEnd ? center : top + rowH;
+                    float endX = inlineEnd ? left - slot / 2f : left / 2f;
+                    float radius = Math.min(size * 0.78f, rowH * (inlineEnd ? 0.46f : 0.31f));
+                    float halfWidth = slot / 2f - Theme.dp(ctx, 1);
+                    p.setStyle(Paint.Style.FILL);
+                    p.setColor(Theme.accentSoft);
+                    canvas.drawRoundRect(endX - halfWidth, endY - radius, endX + halfWidth, endY + radius,
+                            radius, radius, p);
+                    tp.setColor(Theme.accentInk);
+                    tp.setFakeBoldText(true);
+                    canvas.drawText(Logic.BELL[i][1], endX, endY - (tp.ascent() + tp.descent()) / 2f, tp);
+                }
+                continue;
+            }
             tp.setColor(Theme.ink3);
             tp.setTextSize(sp * 8.5f);
             canvas.drawText(Logic.BELL[i][0], left - Theme.dp(ctx, 4), top + Theme.dp(ctx, 11), tp);
@@ -428,6 +470,17 @@ public class ScheduleView extends View {
                 .build();
     }
 
+    // 只缩短显示文本，详情页、调课比较和数据库保留教务原文。
+    static String shortRoom(String room) {
+        String label = room.replaceFirst("[（(][^()（）]*?\\d+人[）)]$", "").trim();
+        int building = label.lastIndexOf('楼');
+        if (building >= 0) {
+            String code = label.substring(building + 1).trim();
+            if (code.matches("[A-Za-z]+\\d+[-－][A-Za-z0-9-]+")) return code;
+        }
+        return label.isEmpty() ? room : label;
+    }
+
     private void drawCourseText(Canvas canvas, PortalClient.Course c, RectF r, float sp) {
         Context ctx = getContext();
         float padX = Theme.dp(ctx, 3.5f), padY = Theme.dp(ctx, 3f);
@@ -435,9 +488,9 @@ public class ScheduleView extends View {
         float availH = r.height() - 2 * padY;
         if (availW <= 8 || availH <= 8) return;
         String title = c.name == null ? "" : c.name;
-        String room = c.room == null ? "" : c.room;
+        String room = c.room == null ? "" : (compact ? shortRoom(c.room) : c.room);
         String teacher = showTeacher && c.teacher != null ? c.teacher : "";
-        String weeks = (!Theme.isGlass() && !Theme.isLine()) || c.weekRaw == null ? "" : c.weekRaw;
+        String weeks = compact || (!Theme.isGlass() && !Theme.isLine()) || c.weekRaw == null ? "" : c.weekRaw;
 
         float gapY = Theme.dp(ctx, 1.5f);
         float[] sizes = {10.5f, 9.5f, 8.5f, 7.5f, 6.5f, 5.8f};
@@ -458,13 +511,20 @@ public class ScheduleView extends View {
         tp.setColor(Theme.courseFg);
         tp.setTextSize(sp * chosen);
         tp.setFakeBoldText(true);
-        StaticLayout tl = build(tp, title, (int) availW);
+        StaticLayout tl = build(compact ? new TextPaint(tp) : tp, title, (int) availW);
         tp.setFakeBoldText(Theme.fontWeight >= 1);
         tp.setTypeface(Theme.fontWeight >= 2 ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
         tp.setTextSize(sp * (chosen - 0.8f));
         tp.setColor(withAlpha(Theme.courseFg, 235));
-        StaticLayout rl = room.isEmpty() ? null : build(tp, room, (int) availW);
+        TextPaint roomPaint = tp;
+        if (compact && !room.isEmpty() && room.matches("[A-Za-z0-9－-]+")) {
+            roomPaint = new TextPaint(tp);
+            float fit = (availW - 1f) / Math.max(1f, roomPaint.measureText(room));
+            if (fit < 1f && fit >= 0.67f) roomPaint.setTextSize(roomPaint.getTextSize() * fit);
+        }
+        StaticLayout rl = room.isEmpty() ? null : build(roomPaint, room, (int) availW);
         StaticLayout el = teacher.isEmpty() ? null : build(tp, teacher, (int) availW);
+        if (compact) tp = new TextPaint(tp);
         tp.setTextSize(sp * Math.max(5.4f, chosen - 1.8f));
         tp.setColor(withAlpha(Theme.courseFg, 210));
         StaticLayout wl = weeks.isEmpty() ? null : build(tp, weeks, (int) availW);
@@ -566,8 +626,6 @@ public class ScheduleView extends View {
                 return true;
             case MotionEvent.ACTION_UP: {
                 if (pinching) return true;
-                float dx = ev.getX() - downX, dy = ev.getY() - downY;
-                float absDx = Math.abs(dx), absDy = Math.abs(dy);
                 if (maxMove < slop) {
                     long now = System.currentTimeMillis();
                     boolean doubleTap = now - lastTapMs < 280
@@ -594,11 +652,12 @@ public class ScheduleView extends View {
                     }
                     return true;
                 }
-                if (zoom <= 1.01f && absDx > Theme.dp(getContext(), 44) && absDx > absDy * 1.4f) {
-                    if (listener != null) listener.onWeekSwipe(dx < 0 ? 1 : -1);
-                }
                 return true;
             }
+            case MotionEvent.ACTION_CANCEL:
+                lastTapMs = 0;
+                pinching = false;
+                return true;
             default:
                 return super.onTouchEvent(ev);
         }

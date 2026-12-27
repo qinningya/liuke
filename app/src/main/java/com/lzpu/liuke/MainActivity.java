@@ -2,8 +2,7 @@ package com.lzpu.liuke;
 
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
-import android.animation.AnimatorSet;
-import android.animation.ObjectAnimator;
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.ClipData;
@@ -32,6 +31,10 @@ import android.view.animation.DecelerateInterpolator;
 import android.webkit.CookieManager;
 import android.webkit.ValueCallback;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebChromeClient;
+import android.widget.ProgressBar;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -53,23 +56,29 @@ import java.util.Locale;
 public class MainActivity extends Activity {
     private static final int MP = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WC = ViewGroup.LayoutParams.WRAP_CONTENT;
-    private static final String[] TAB_LABELS = {"课表", "调课", "考试", "成绩", "我的"};
+    private static final String[] TAB_LABELS = {"课表", "调课", "考试", "我的"};
+    private static final int TAB_EXAMS = 2, TAB_ME = 3;
     private static final String UPDATE_URL = PortalClient.YUN_SHARE_PAGE;
 
     private Store store;
-    private final PortalClient client = new PortalClient();
+    private final PortalClient updateClient = new PortalClient();
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private LinearLayout root, content, navBar;
     private FrameLayout stage;
-    private AnimatorSet pageAnim;
-    private final TextView[] navItems = new TextView[5];
-    private final View[] navDots = new View[5];
-    private final NavIcon[] navIcons = new NavIcon[5];
+    private ValueAnimator pageAnim;
+    private final TextView[] navItems = new TextView[TAB_LABELS.length];
+    private final View[] navDots = new View[TAB_LABELS.length];
+    private final NavIcon[] navIcons = new NavIcon[TAB_LABELS.length];
 
     private int tab = 0;
     private int week = 1;
     private int examSeg = 0;
+    private boolean showGrades;
+    private int lastWeek, lastToday;
+    private String displayDate;
+    private Dialog weekDialog, noticeDialog;
+    private final Runnable dayCheck = this::checkDate;
     private boolean busy = false;
     private String syncError = "";
     private String termXnm = "", termXqm = "", termLabel = "", termSeason = "";
@@ -102,11 +111,13 @@ public class MainActivity extends Activity {
         setContentView(root);
 
         refreshTerm();
-        week = clampWeek(Logic.weekOf(week1, Calendar.getInstance()));
+        week = nearestWeek();
+        TodayWidget.refresh(this);
 
         if (store.hasCookies()) {
             showMain();
-            sync(false);
+            // 从旧版本更新时可能只有姓名，首次进入即补齐学号。
+            if (store.studentNumber().isEmpty()) sync(false);
         } else {
             showLogin("");
         }
@@ -117,6 +128,7 @@ public class MainActivity extends Activity {
         super.onConfigurationChanged(newConfig);
         // 旋转或改变窗口尺寸：已进入主界面时按新宽度重排（横屏切到侧边导航），不丢当前页签
         if (loginWeb != null || content == null) return;
+        if (weekDialog != null) weekDialog.dismiss();
         applyTheme();
         showMain();
     }
@@ -124,17 +136,50 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        checkDate();
         // 回到前台且距上次同步超过 10 分钟时自动后台同步一次
         if (content != null && loginWeb == null && store.hasCookies() && !busy && !silentRunning) {
             long last = store.prefLong("last_sync", 0);
-            if (last > 0 && System.currentTimeMillis() - last > 10 * 60 * 1000L) sync(false);
+            if (last <= 0 || System.currentTimeMillis() - last > 10 * 60 * 1000L) sync(false);
         }
+    }
+
+    @Override
+    protected void onPause() {
+        ui.removeCallbacks(dayCheck);
+        super.onPause();
+    }
+
+    // 运行中跨过周一或从后台回来时，跟随本周；主动翻到其他周时保留浏览位置。
+    private void checkDate() {
+        Calendar now = Calendar.getInstance();
+        String date = Logic.fmtDate(now);
+        if (!date.equals(displayDate)) {
+            boolean follow = lastToday == 0 || week == lastToday;
+            String oldTerm = termLabel;
+            refreshTerm();
+            if (weekDialog != null) weekDialog.dismiss();
+            week = follow || !oldTerm.equals(termLabel) ? nearestWeek() : clampWeek(week);
+            if (content != null && loginWeb == null) {
+                renderTab();
+                if (!oldTerm.equals(termLabel) && store.hasCookies()) sync(false);
+            }
+            TodayWidget.refresh(this);
+        }
+        ui.removeCallbacks(dayCheck);
+        long nextDay = Logic.addDays(Logic.startOfDay(now), 1).getTimeInMillis();
+        ui.postDelayed(dayCheck, Math.max(1000L, nextDay - now.getTimeInMillis() + 250));
     }
 
     @Override
     public void onBackPressed() {
         if (loginWeb != null && loginWeb.canGoBack()) {
             loginWeb.goBack();
+            return;
+        }
+        if (loginWeb == null && tab == TAB_EXAMS && examSeg == 1 && showGrades) {
+            showGrades = false;
+            renderTab();
             return;
         }
         super.onBackPressed();
@@ -150,6 +195,8 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) { }
             loginWeb = null;
         }
+        if (weekDialog != null) weekDialog.dismiss();
+        if (noticeDialog != null) noticeDialog.dismiss();
         super.onDestroy();
     }
 
@@ -174,17 +221,23 @@ public class MainActivity extends Activity {
         termXqm = t[1];
         termLabel = t[2];
         termSeason = t[3];
-        Calendar d = Logic.defaultWeek1(termXnm, termXqm);
-        week1 = Logic.parseDate(store.prefStr("week1_" + termLabel, ""));
-        if (week1 == null) week1 = d;
+        week1 = store.semesterStart(t);
+        lastWeek = store.semesterLength(termLabel, week1);
+        Calendar today = Calendar.getInstance();
+        displayDate = Logic.fmtDate(today);
+        lastToday = Logic.teachingWeek(week1, today, lastWeek);
     }
 
     private int clampWeek(int w) {
-        return Math.max(1, Math.min(60, w));
+        return Math.max(1, Math.min(lastWeek, w));
+    }
+
+    private int nearestWeek() {
+        return clampWeek(Logic.weekOf(week1, Calendar.getInstance()));
     }
 
     private int currentWeek() {
-        return clampWeek(Logic.weekOf(week1, Calendar.getInstance()));
+        return Logic.teachingWeek(week1, Calendar.getInstance(), lastWeek);
     }
 
     private String termTitle() {
@@ -271,17 +324,6 @@ public class MainActivity extends Activity {
         return b;
     }
 
-    private TextView arrowButton(String glyph, View.OnClickListener l) {
-        TextView t = tv(glyph, 20, Theme.ink, false);
-        t.setGravity(Gravity.CENTER);
-        t.setBackground(roundBg(Theme.surfaceAlt, 18));
-        t.setOnClickListener(l);
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(dp(36), dp(36));
-        p.setMargins(dp(8), 0, 0, 0);
-        t.setLayoutParams(p);
-        return t;
-    }
-
     private LinearLayout pageHead(String title, String sub) {
         LinearLayout h = new LinearLayout(this);
         h.setOrientation(LinearLayout.VERTICAL);
@@ -366,7 +408,7 @@ public class MainActivity extends Activity {
         bt.setOrientation(LinearLayout.VERTICAL);
         bt.setPadding(dp(12), 0, 0, 0);
         bt.addView(tv("登录教务", 20, Theme.ink, true));
-        bt.addView(tv("在下方学校统一身份认证页面登录。柳课不保存学号与密码，只在本机加密保存教务会话。", 11.5f, Theme.ink3, false));
+        bt.addView(tv("通过学校统一身份认证登录。柳课在本机加密保存学号和教务会话，不保存密码。", 11.5f, Theme.ink3, false));
         brandRow.addView(bt, lp(0, WC, 1f));
         page.addView(brandRow);
 
@@ -440,6 +482,7 @@ public class MainActivity extends Activity {
             String c = cm.getCookie("http://zfjw.lzzy.net/");
             if (c == null) c = cm.getCookie("http://zfjw.lzzy.net");
             if (c == null || !c.contains("JSESSIONID")) return false;
+            if (loginWeb != null) store.clearStudentProfile();
             store.saveCookies(c);
             return true;
         } catch (Exception e) {
@@ -628,7 +671,7 @@ public class MainActivity extends Activity {
             navBar = buildNav(false);
             root.addView(navBar);
         }
-        if (tab < 0 || tab > 4) tab = 0;
+        if (tab < 0 || tab >= TAB_LABELS.length) tab = 0;
         renderTab();
         updateNav();
         if (silentBox != null) {
@@ -652,11 +695,11 @@ public class MainActivity extends Activity {
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        // 宽屏时把五个页签收拢在中间 560dp 内，窄屏保持等分铺满
+        // 宽屏时把四个页签收拢在中间 560dp 内，窄屏保持等分铺满
         int screenPx = getResources().getDisplayMetrics().widthPixels;
         int side = Math.max(dp(6), (screenPx - dp(560)) / 2);
         row.setPadding(side, dp(5), side, dp(8));
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < TAB_LABELS.length; i++) {
             final int idx = i;
             LinearLayout item = new LinearLayout(this);
             item.setOrientation(LinearLayout.VERTICAL);
@@ -667,7 +710,7 @@ public class MainActivity extends Activity {
             dlp.bottomMargin = dp(4);
             dlp.gravity = Gravity.CENTER_HORIZONTAL;
             item.addView(dot, dlp);
-            NavIcon icon = NavIcon.make(this, i, Theme.ink3);
+            NavIcon icon = NavIcon.make(this, i == TAB_ME ? 4 : i, Theme.ink3);
             LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(22), dp(22));
             ilp.bottomMargin = dp(2);
             item.addView(icon, ilp);
@@ -701,7 +744,7 @@ public class MainActivity extends Activity {
         rail.addView(logo, new LinearLayout.LayoutParams(dp(36), dp(36)));
         rail.addView(spacer(18));
 
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < TAB_LABELS.length; i++) {
             final int idx = i;
             LinearLayout item = new LinearLayout(this);
             item.setOrientation(LinearLayout.VERTICAL);
@@ -712,7 +755,7 @@ public class MainActivity extends Activity {
             dlp.bottomMargin = dp(5);
             dlp.gravity = Gravity.CENTER_HORIZONTAL;
             item.addView(dot, dlp);
-            NavIcon icon = NavIcon.make(this, i, Theme.ink3);
+            NavIcon icon = NavIcon.make(this, i == TAB_ME ? 4 : i, Theme.ink3);
             LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(24), dp(24));
             ilp.bottomMargin = dp(3);
             item.addView(icon, ilp);
@@ -735,7 +778,7 @@ public class MainActivity extends Activity {
     }
 
     private void updateNav() {
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < TAB_LABELS.length; i++) {
             if (navItems[i] != null) {
                 boolean active = i == tab;
                 navItems[i].setTextColor(active ? Theme.accentInk : Theme.ink3);
@@ -762,10 +805,12 @@ public class MainActivity extends Activity {
         return stage;
     }
 
-    /** 切换页签：旧页滑出淡出、新页滑入淡入并轻微缩放，方向跟随页签顺序。 */
+    /** 页签与课表使用相同的动效，方向跟随页签顺序。 */
     private void selectTab(int idx) {
-        if (idx < 0 || idx > 4) return;
+        if (idx < 0 || idx >= TAB_LABELS.length) return;
         int prev = tab;
+        if (idx == 0 && prev == 0) week = nearestWeek();
+        if (idx != TAB_EXAMS) showGrades = false;
         tab = idx;
         updateNav();
         FrameLayout st = ensureStage();
@@ -778,7 +823,8 @@ public class MainActivity extends Activity {
         st.removeAllViews();
         View incoming = buildTabView();
         if (incoming == null) return;
-        if (outgoing == null || prev == idx || !store.prefBool("page_anim", true)) {
+        PageMotion motion = PageMotion.selected(store);
+        if (outgoing == null || prev == idx || motion == PageMotion.NONE) {
             st.addView(incoming, new FrameLayout.LayoutParams(MP, MP));
             return;
         }
@@ -787,47 +833,25 @@ public class MainActivity extends Activity {
         outgoing.setOnTouchListener((v, e) -> true);
         st.addView(outgoing, new FrameLayout.LayoutParams(MP, MP));
         st.addView(incoming, new FrameLayout.LayoutParams(MP, MP));
-        float dist = dp(isWide() ? 30 : 48);
         int dir = idx > prev ? 1 : -1;
-        incoming.setAlpha(0f);
-        incoming.setTranslationX(dir * dist);
-        incoming.setScaleX(0.975f);
-        incoming.setScaleY(0.975f);
-
-        AnimatorSet set = new AnimatorSet();
-        set.playTogether(
-                ObjectAnimator.ofFloat(incoming, "alpha", 0f, 1f),
-                ObjectAnimator.ofFloat(incoming, "translationX", dir * dist, 0f),
-                ObjectAnimator.ofFloat(incoming, "scaleX", 0.975f, 1f),
-                ObjectAnimator.ofFloat(incoming, "scaleY", 0.975f, 1f),
-                ObjectAnimator.ofFloat(outgoing, "alpha", 1f, 0f),
-                ObjectAnimator.ofFloat(outgoing, "translationX", 0f, -dir * dist * 0.55f),
-                ObjectAnimator.ofFloat(outgoing, "scaleX", 1f, 0.985f)
-        );
-        set.setDuration(300);
-        set.setInterpolator(new DecelerateInterpolator(1.5f));
-        set.addListener(new AnimatorListenerAdapter() {
-            @Override
-            public void onAnimationEnd(Animator animation) {
-                try { st.removeView(outgoing); } catch (Exception ignored) { }
-                incoming.setAlpha(1f);
-                incoming.setTranslationX(0f);
-                incoming.setScaleX(1f);
-                incoming.setScaleY(1f);
-                if (pageAnim == set) pageAnim = null;
-            }
-
-            @Override
-            public void onAnimationCancel(Animator animation) {
-                try { st.removeView(outgoing); } catch (Exception ignored) { }
-                incoming.setAlpha(1f);
-                incoming.setTranslationX(0f);
-                incoming.setScaleX(1f);
-                incoming.setScaleY(1f);
+        motion.apply(incoming, dir, st.getWidth());
+        ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
+        anim.setDuration(285);
+        anim.setInterpolator(new DecelerateInterpolator(1.45f));
+        anim.addUpdateListener(a -> {
+            float p = (float) a.getAnimatedValue();
+            motion.apply(outgoing, -dir * p, st.getWidth());
+            motion.apply(incoming, dir * (1f - p), st.getWidth());
+        });
+        anim.addListener(new AnimatorListenerAdapter() {
+            @Override public void onAnimationEnd(Animator animation) {
+                st.removeView(outgoing);
+                motion.apply(incoming, 0f, st.getWidth());
+                if (pageAnim == animation) pageAnim = null;
             }
         });
-        pageAnim = set;
-        set.start();
+        pageAnim = anim;
+        anim.start();
     }
 
     private View buildTabView() {
@@ -838,8 +862,6 @@ public class MainActivity extends Activity {
                 return buildChanges();
             case 2:
                 return buildExams();
-            case 3:
-                return buildGrades();
             default:
                 return buildMe();
         }
@@ -857,111 +879,184 @@ public class MainActivity extends Activity {
         if (v != null) st.addView(v, new FrameLayout.LayoutParams(MP, MP));
     }
 
-    /** 周次切换过渡：方向性滑入 + 淡入。 */
-    private void animateWeek(int delta) {
-        renderTab();
-        View v = stage != null && stage.getChildCount() > 0 ? stage.getChildAt(0) : null;
-        if (v == null) return;
-        v.setAlpha(0f);
-        v.setTranslationX(delta > 0 ? dp(28) : -dp(28));
-        v.animate().alpha(1f).translationX(0f).setDuration(240)
-                .setInterpolator(new DecelerateInterpolator(1.4f)).start();
-    }
-
     // ---------- 课表页 ----------
 
     private View buildSchedule() {
-        final int curWeek = currentWeek();
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
         applyPageBg(page);
 
         LinearLayout head = new LinearLayout(this);
-        head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(Gravity.CENTER_VERTICAL);
         head.setPadding(dp(18), dp(14), dp(14), dp(6));
-
         LinearLayout left = new LinearLayout(this);
         left.setOrientation(LinearLayout.VERTICAL);
-        left.addView(tv("第 " + week + " 周", 22, Theme.ink, true));
-        left.addView(tv(termTitle() + " · " + Logic.weekRangeText(week1, week), 11.5f, Theme.ink3, false));
-        if (week != curWeek) {
-            TextView back = tv("回到本周", 12, Theme.accentInk, true);
-            back.setPadding(0, dp(4), 0, 0);
-            back.setOnClickListener(v -> {
-                week = currentWeek();
-                renderTab();
-            });
-            left.addView(back);
-        }
+        LinearLayout title = new LinearLayout(this);
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        TextView heading = tv("", 22, Theme.ink, true);
+        heading.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        title.addView(heading);
+        TextView back = tv("", 11.5f, Theme.accentInk, true);
+        back.setBackground(roundBg(Theme.accentSoft, 12));
+        back.setPadding(dp(10), dp(4), dp(10), dp(4));
+        title.addView(back, margins(WC, WC, 10, 0, 0, 0));
+        left.addView(title);
+        TextView dates = tv("", 11.5f, Theme.ink3, false);
+        dates.setSingleLine();
+        dates.setEllipsize(TextUtils.TruncateAt.END);
+        left.addView(dates, lp(MP, WC));
         head.addView(left, lp(0, WC, 1f));
-        head.addView(arrowButton("‹", v -> {
-            if (week > 1) {
-                week--;
-                animateWeek(-1);
-            }
-        }));
-        head.addView(arrowButton("›", v -> {
-            if (week < 60) {
-                week++;
-                animateWeek(1);
-            }
-        }));
         page.addView(head);
 
-        List<PortalClient.Course> all = store.loadCourses(termLabel);
+        int thisWeek = currentWeek();
         Calendar now = Calendar.getInstance();
-
-        if (week == curWeek) {
-            Logic.NextInfo ni = Logic.nextClass(all, week1, now);
-            if (ni != null) page.addView(buildNextCard(ni, now));
-        }
-
-        List<PortalClient.Course> filtered = new ArrayList<>();
-        for (PortalClient.Course c : all) {
-            if (c.weeks.isEmpty() || c.weeks.contains(week)) filtered.add(c);
-        }
+        List<PortalClient.Course> courses = store.loadCourses(termLabel);
         boolean showExam = store.prefBool("show_exam", true);
-        List<Logic.ExamSlot> slots = new ArrayList<>();
-        if (showExam) {
-            for (PortalClient.Exam e : store.loadExams(termLabel)) {
-                Logic.ExamSlot s = Logic.examSlot(week1, week, e);
-                if (s != null) slots.add(s);
+        List<PortalClient.Exam> exams = showExam ? store.loadExams(termLabel) : new ArrayList<>();
+        Logic.NextInfo next = thisWeek == 0 ? null : Logic.nextClass(courses, week1, now, lastWeek);
+        View reminder = next == null ? null : buildNextCard(next, now);
+        WeekPager.Pages pages = new WeekPager.Pages() {
+            @Override public ScheduleView create(int number) {
+                return buildGrid(number, thisWeek, courses, exams, showExam);
+            }
+
+            @Override public void selected(int number) {
+                week = number;
+                heading.setText("第 " + number + " 周");
+                dates.setText(termTitle() + " · " + Logic.weekRangeText(week1, number));
+                updateAction(store.prefBool("reminder_folded", false));
+            }
+
+            @Override public void reminderFolded(boolean folded) {
+                store.setPrefBool("reminder_folded", folded);
+                updateAction(folded);
+            }
+
+            private void updateAction(boolean folded) {
+                boolean here = week == thisWeek;
+                back.setText(here ? (next != null && next.current ? "正在上  ﹀" : "下一节  ﹀") : "回到本周");
+                back.setContentDescription(here ? "展开课程提醒" : "回到本周");
+                back.setVisibility(thisWeek > 0 && (!here || (folded && reminder != null)) ? View.VISIBLE : View.INVISIBLE);
+            }
+        };
+        pages.selected(week);
+        WeekPager pager = new WeekPager(this, week, thisWeek, lastWeek, reminder,
+                store.prefBool("reminder_folded", false), PageMotion.selected(store), pages);
+        if (reminder != null) reminder.setOnClickListener(v -> pager.toggleReminder());
+        back.setOnClickListener(v -> {
+            if (week == thisWeek) pager.toggleReminder();
+            else pager.goTo(thisWeek);
+        });
+        TextView choose = tv("选周", 13, Theme.accentInk, true);
+        choose.setGravity(Gravity.CENTER);
+        choose.setBackground(roundBg(Theme.accentSoft, 18));
+        choose.setContentDescription("选择本学期周次");
+        choose.setOnClickListener(v -> showWeekPicker(pager));
+        head.addView(choose, lp(dp(64), dp(38)));
+        page.addView(pager, lp(MP, 0, 1f));
+        return page;
+    }
+
+    private void showWeekPicker(WeekPager pager) {
+        if (weekDialog != null && weekDialog.isShowing()) return;
+        final Dialog d = makeDialog();
+        weekDialog = d;
+        d.setOnDismissListener(ignored -> weekDialog = null);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(Glass.dialog(this));
+        box.setPadding(dp(14), dp(14), dp(14), dp(14));
+        LinearLayout title = new LinearLayout(this);
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        title.addView(tv("选择周次", 19, Theme.ink, true), lp(0, WC, 1f));
+        TextView cancel = tv("取消", 14, Theme.accentInk, true);
+        cancel.setPadding(dp(12), dp(9), dp(6), dp(9));
+        cancel.setOnClickListener(v -> d.dismiss());
+        title.addView(cancel);
+        box.addView(title);
+        int today = currentWeek();
+        box.addView(tv(termTitle() + " · 共 " + lastWeek + " 周" +
+                (today == 0 ? " · 非教学周" : " · 本周第 " + today + " 周"), 12, Theme.ink2, false));
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout grid = new LinearLayout(this);
+        grid.setOrientation(LinearLayout.VERTICAL);
+        int columns = getResources().getConfiguration().screenWidthDp < 350 ? 3 : 4;
+        int rows = (lastWeek + columns - 1) / columns;
+        for (int r = 0; r < rows; r++) {
+            LinearLayout row = new LinearLayout(this);
+            grid.addView(row);
+            for (int col = 0; col < columns; col++) {
+                final int number = r * columns + col + 1;
+                if (number > lastWeek) {
+                    row.addView(new View(this), margins(0, WC, 3, 3, 3, 3, 1f));
+                    continue;
+                }
+                boolean selected = number == week, here = number == today;
+                Calendar monday = Logic.mondayOf(week1, number);
+                LinearLayout cell = new LinearLayout(this);
+                cell.setGravity(Gravity.CENTER);
+                cell.setOrientation(LinearLayout.VERTICAL);
+                cell.setBackground(roundBg(selected ? Theme.accent : here ? Theme.accentSoft : Theme.surfaceAlt, 12));
+                cell.addView(tv("第" + number + "周", 13, selected ? Theme.onAccent :
+                        here ? Theme.accentInk : Theme.ink, true), lp(WC, WC));
+                String hint = (here ? "本周" : Logic.fmMdSlash(monday) + " 起");
+                cell.addView(tv(hint, 10.5f, selected ? Theme.onAccent : here ? Theme.accentInk : Theme.ink2,
+                        here), lp(WC, WC));
+                cell.setSelected(selected);
+                cell.setContentDescription("第" + number + "周，" + Logic.weekRangeText(week1, number)
+                        + (here ? "，本周" : ""));
+                cell.setOnClickListener(v -> {
+                    d.dismiss();
+                    if (pager.isAttachedToWindow()) pager.goTo(number);
+                    else if (tab == 0 && loginWeb == null) {
+                        week = clampWeek(number);
+                        renderTab();
+                    }
+                });
+                row.addView(cell, margins(0, dp(56), 3, 3, 3, 3, 1f));
             }
         }
+        scroll.addView(grid);
+        int maxHeight = Math.max(dp(80), dp(getResources().getConfiguration().screenHeightDp - 182));
+        box.addView(scroll, margins(MP, Math.min(maxHeight, rows * dp(62)), 0, 12, 0, 0));
+        showDialogContent(d, box);
+        if (d.getWindow() != null) d.getWindow().setDimAmount(0.32f);
+        scroll.post(() -> scroll.scrollTo(0, Math.max(0, ((week - 1) / columns) * dp(62)
+                - (scroll.getHeight() - dp(62)) / 2)));
+    }
 
-        Calendar mon = Logic.mondayOf(week1, week);
+    private ScheduleView buildGrid(int number, int thisWeek, List<PortalClient.Course> courses,
+                                   List<PortalClient.Exam> exams, boolean showExam) {
+        List<PortalClient.Course> filtered = new ArrayList<>();
+        for (PortalClient.Course c : courses) {
+            if (c.weeks.isEmpty() || c.weeks.contains(number)) filtered.add(c);
+        }
+        List<Logic.ExamSlot> slots = new ArrayList<>();
+        for (PortalClient.Exam e : exams) {
+            Logic.ExamSlot slot = Logic.examSlot(week1, number, e);
+            if (slot != null) slots.add(slot);
+        }
+
+        Calendar mon = Logic.mondayOf(week1, number);
         String[] dates = new String[7];
         for (int i = 0; i < 7; i++) dates[i] = Logic.fmMdSlash(Logic.addDays(mon, i));
-
+        Calendar now = Calendar.getInstance();
         int nowMin = now.get(Calendar.HOUR_OF_DAY) * 60 + now.get(Calendar.MINUTE);
-        int todayDow = Logic.dayOfWeek(now);
-
-        ScheduleView sv = new ScheduleView(this);
-        sv.setData(filtered, slots, store.prefBool("show_teacher", true), showExam,
-                week == curWeek, week == curWeek ? todayDow : 0, week == curWeek ? nowMin : -1, dates);
-        sv.setListener(new ScheduleView.Listener() {
-            @Override
-            public void onCourseTap(PortalClient.Course c) {
+        boolean today = number == thisWeek;
+        ScheduleView grid = new ScheduleView(this);
+        grid.setCompact(store.prefBool("compact_schedule", true));
+        grid.setData(filtered, slots, store.prefBool("show_teacher", true), showExam, today,
+                today ? Logic.dayOfWeek(now) : 0, today ? nowMin : -1, dates);
+        grid.setListener(new ScheduleView.Listener() {
+            @Override public void onCourseTap(PortalClient.Course c) {
                 showCourseDialog(c);
             }
 
-            @Override
-            public void onExamTap(Logic.ExamSlot s) {
+            @Override public void onExamTap(Logic.ExamSlot s) {
                 showExamDialog(s.exam);
             }
-
-            @Override
-            public void onWeekSwipe(int delta) {
-                int nw = week + delta;
-                if (nw >= 1 && nw <= 60) {
-                    week = nw;
-                    animateWeek(delta);
-                }
-            }
         });
-        page.addView(sv, lp(MP, 0, 1f));
-        return page;
+        return grid;
     }
 
     private View buildNextCard(Logic.NextInfo ni, Calendar now) {
@@ -969,38 +1064,44 @@ public class MainActivity extends Activity {
         int nowMin = now.get(Calendar.HOUR_OF_DAY) * 60 + now.get(Calendar.MINUTE);
 
         LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.HORIZONTAL);
-        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setOrientation(LinearLayout.VERTICAL);
         card.setBackground(roundBg(Theme.surface, 16));
-        card.setPadding(dp(14), dp(11), dp(14), dp(11));
+        card.setPadding(dp(14), dp(7), dp(14), dp(11));
         card.setLayoutParams(margins(MP, WC, 18, 2, 18, 8));
 
-        LinearLayout left = new LinearLayout(this);
-        left.setOrientation(LinearLayout.VERTICAL);
-        String tag, rightTxt;
+        String tag;
         if (ni.current) {
             tag = "正在上 · 剩余 " + Math.max(0, ni.endMin - nowMin) + " 分钟";
-            rightTxt = Logic.BELL[ni.course.endSec - 1][1] + " 下课";
+            tag += " · " + Logic.BELL[ni.course.endSec - 1][1] + " 下课";
         } else if (ni.offsetDays == 0) {
             int diff = Math.max(0, ni.startMin - nowMin);
             tag = "下一节 · " + diff + " 分钟后";
-            rightTxt = Logic.BELL[ni.course.startSec - 1][0] + " 上课";
+            tag += " · " + Logic.BELL[ni.course.startSec - 1][0] + " 上课";
         } else if (ni.offsetDays == 1) {
             tag = "下一节 · 明天";
-            rightTxt = Logic.timeRange(ni.course);
         } else {
             Calendar d = Logic.addDays(now, ni.offsetDays);
             tag = "下一节 · " + Logic.weekdayOf(d);
-            rightTxt = Logic.timeRange(ni.course);
         }
-        left.addView(tv(tag, 11, Theme.accentInk, true));
-        String title = ni.course.name + (showT && !ni.course.room.isEmpty() ? " · " + ni.course.room : "");
-        left.addView(tv(title, 14.5f, Theme.ink, true));
+        LinearLayout bar = new LinearLayout(this);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.addView(tv(tag, 11.5f, Theme.accentInk, true), lp(0, WC, 1f));
+        TextView fold = tv("收起", 11.5f, Theme.accentInk, true);
+        bar.addView(fold);
+        TextView arrow = tv("›", 19, Theme.accentInk, false);
+        arrow.setGravity(Gravity.CENTER);
+        arrow.setRotation(-90);
+        arrow.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        bar.addView(arrow, lp(dp(20), dp(26)));
+        card.addView(bar);
+        String room = store.prefBool("compact_schedule", true)
+                ? ScheduleView.shortRoom(ni.course.room) : ni.course.room;
+        String title = ni.course.name + (showT && !room.isEmpty() ? " · " + room : "");
+        card.addView(tv(title, 14.5f, Theme.ink, true));
         String sub = Logic.secLabel(ni.course) + " " + Logic.timeRange(ni.course)
                 + (showT && !ni.course.teacher.isEmpty() ? " · " + ni.course.teacher : "");
-        left.addView(tv(sub, 11.5f, Theme.ink3, false));
-        card.addView(left, lp(0, WC, 1f));
-        card.addView(tv(rightTxt, 12, Theme.accentInk, true));
+        card.addView(tv(sub, 11.5f, Theme.ink3, false));
+        card.setContentDescription(tag + "，" + title + "，" + sub + "，收起课程提醒");
         return card;
     }
 
@@ -1148,19 +1249,131 @@ public class MainActivity extends Activity {
         card.setPadding(dp(14), dp(12), dp(14), dp(12));
         card.setLayoutParams(margins(MP, WC, 18, 0, 18, 8));
         card.addView(tv(n.title, 13.5f, Theme.ink, false));
-        TextView sub = tv("教务通知 · 点击查看原文", 10.5f, Theme.ink3, false);
+        TextView sub = tv("教务通知 · 在柳课内阅读", 10.5f, Theme.ink3, false);
         sub.setPadding(0, dp(4), 0, 0);
         card.addView(sub);
-        card.setOnClickListener(v -> openUrl(n.url));
+        card.setOnClickListener(v -> showNotice(n));
         return card;
     }
 
-    private void openUrl(String url) {
-        try {
-            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
-        } catch (Exception e) {
-            Toast.makeText(this, "无法打开链接", Toast.LENGTH_SHORT).show();
+    private void showNotice(PortalClient.Notice notice) {
+        if (noticeDialog != null) return;
+        String url = PortalClient.noticeUrl(notice.url);
+        if (url.isEmpty()) {
+            Toast.makeText(this, "这条通知没有可用的校内链接", Toast.LENGTH_SHORT).show();
+            return;
         }
+        final Dialog dialog = makeDialog();
+        noticeDialog = dialog;
+        LinearLayout reader = new LinearLayout(this);
+        reader.setOrientation(LinearLayout.VERTICAL);
+        reader.setBackgroundColor(Theme.bg);
+        LinearLayout bar = new LinearLayout(this);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(dp(6), dp(4), dp(6), dp(4));
+        TextView close = tv("返回", 14, Theme.accentInk, true);
+        close.setGravity(Gravity.CENTER);
+        close.setOnClickListener(v -> dialog.dismiss());
+        bar.addView(close, lp(dp(58), dp(44)));
+        TextView heading = tv("教务通知", 16, Theme.ink, true);
+        heading.setGravity(Gravity.CENTER);
+        bar.addView(heading, lp(0, WC, 1f));
+        TextView reload = tv("刷新", 14, Theme.accentInk, true);
+        reload.setGravity(Gravity.CENTER);
+        bar.addView(reload, lp(dp(58), dp(44)));
+        reader.addView(bar);
+        ProgressBar progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progress.setProgressTintList(ColorStateList.valueOf(Theme.accent));
+        reader.addView(progress, lp(MP, dp(3)));
+        TextView error = tv("", 13, Theme.ink2, false);
+        error.setGravity(Gravity.CENTER);
+        error.setPadding(dp(20), dp(14), dp(20), dp(14));
+        error.setVisibility(View.GONE);
+        reader.addView(error);
+        WebView web = new WebView(this);
+        reader.addView(web, lp(MP, 0, 1f));
+        WebSettings settings = web.getSettings();
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setUseWideViewPort(true);
+        settings.setLoadWithOverviewMode(true);
+        settings.setBuiltInZoomControls(true);
+        settings.setDisplayZoomControls(false);
+        settings.setSupportMultipleWindows(false);
+        settings.setJavaScriptCanOpenWindowsAutomatically(false);
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override public void onProgressChanged(WebView view, int percent) {
+                progress.setProgress(percent);
+                progress.setVisibility(percent < 100 ? View.VISIBLE : View.INVISIBLE);
+            }
+        });
+        web.setWebViewClient(new WebViewClient() {
+            @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                if (!PortalClient.noticeUrl(request.getUrl().toString()).isEmpty()) return false;
+                if (request.isForMainFrame()) Toast.makeText(MainActivity.this,
+                        "仅支持在此查看校内页面", Toast.LENGTH_SHORT).show();
+                return true;
+            }
+
+            @Override public void onPageStarted(WebView view, String target, Bitmap icon) {
+                error.setVisibility(View.GONE);
+                view.setVisibility(View.VISIBLE);
+            }
+
+            @Override public void onPageFinished(WebView view, String target) {
+                // 仅调整教务通知正文排版，不改认证页或附件页面。
+                Uri uri = Uri.parse(target);
+                if (!"zfjw.lzzy.net".equalsIgnoreCase(uri.getHost())
+                        || !"/xtgl/xwck_ckXw.html".equals(uri.getPath())) return;
+                String css = "table{width:100%!important;max-width:100%!important;min-width:0!important;"
+                        + "margin-left:0!important;margin-right:0!important;table-layout:fixed!important;"
+                        + "border-collapse:collapse!important}table col,table td,table th{width:auto!important;"
+                        + "min-width:0!important;height:auto!important}table td,table th{padding:5px 2px!important;"
+                        + "vertical-align:middle!important}table td,table th,table p,table span,table div{"
+                        + "white-space:normal!important;overflow-wrap:anywhere!important;text-indent:0!important;"
+                        + "font-size:13px!important;line-height:1.55!important;letter-spacing:normal!important}"
+                        + "table p{margin:0!important}img{max-width:100%!important;height:auto!important}"
+                        + "p,a{overflow-wrap:anywhere!important}";
+                view.evaluateJavascript("(function(){if(!document.head||document.getElementById('liuke-mobile'))return;"
+                        + "var s=document.createElement('style');s.id='liuke-mobile';s.textContent="
+                        + org.json.JSONObject.quote(css) + ";document.head.appendChild(s);})();", null);
+            }
+
+            private void failed(WebView view) {
+                view.setVisibility(View.GONE);
+                progress.setVisibility(View.INVISIBLE);
+                error.setText(notice.title + "\n\n原文加载失败，点右上角刷新重试。");
+                error.setVisibility(View.VISIBLE);
+            }
+
+            @Override public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError e) {
+                if (request.isForMainFrame()) failed(view);
+            }
+
+            @Override public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse response) {
+                if (request.isForMainFrame()) failed(view);
+            }
+        });
+        web.setDownloadListener((link, agent, disposition, mime, length) ->
+                Toast.makeText(this, "此附件暂不支持在线预览", Toast.LENGTH_SHORT).show());
+        reload.setOnClickListener(v -> web.loadUrl(url));
+        dialog.setOnDismissListener(d -> {
+            noticeDialog = null;
+            web.stopLoading();
+            reader.removeView(web);
+            web.destroy();
+        });
+        dialog.setContentView(reader);
+        dialog.show();
+        Window w = dialog.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(Theme.bg));
+            w.setDimAmount(0f);
+            w.setLayout(MP, MP);
+        }
+        web.loadUrl(url);
     }
 
     // ---------- 考试页 ----------
@@ -1186,6 +1399,7 @@ public class MainActivity extends Activity {
             if (i == examSeg) t.setBackground(roundBg(Theme.surface, 10));
             t.setOnClickListener(v -> {
                 examSeg = idx;
+                showGrades = false;
                 renderTab();
             });
             seg.addView(t, lp(0, WC, 1f));
@@ -1211,6 +1425,23 @@ public class MainActivity extends Activity {
                 for (int i = 1; i < up.size(); i++) page.addView(examRow(up.get(i), false));
             }
         } else {
+            LinearLayout grades = cardBox(null);
+            grades.setOrientation(LinearLayout.HORIZONTAL);
+            grades.setGravity(Gravity.CENTER_VERTICAL);
+            grades.addView(NavIcon.make(this, 3, Theme.accentInk), lp(dp(22), dp(22)));
+            grades.addView(tv("成绩", 15, Theme.ink, true), margins(0, WC, 10, 0, 0, 0, 1f));
+            grades.addView(tv(showGrades ? "收起" : "查看成绩与绩点", 12, Theme.accentInk, false));
+            TextView arrow = tv("›", 20, Theme.accentInk, false);
+            arrow.setGravity(Gravity.CENTER);
+            arrow.setRotation(showGrades ? -90 : 90);
+            grades.addView(arrow, lp(dp(24), dp(26)));
+            grades.setOnClickListener(v -> {
+                showGrades = !showGrades;
+                renderTab();
+            });
+            page.addView(grades);
+            if (showGrades) appendGrades(page);
+            page.addView(sectionTitle("已考记录"));
             if (past.isEmpty()) {
                 page.addView(emptyCard("暂无已考记录", "考完的考试会按日期倒序排列在这里。"));
             } else {
@@ -1302,14 +1533,7 @@ public class MainActivity extends Activity {
 
     // ---------- 成绩页 ----------
 
-    private View buildGrades() {
-        ScrollView sv = new ScrollView(this);
-        applyPageBg(sv);
-        LinearLayout page = new LinearLayout(this);
-        page.setOrientation(LinearLayout.VERTICAL);
-        page.setPadding(0, 0, 0, dp(18));
-        page.addView(pageHead("成绩", termTitle()));
-
+    private void appendGrades(LinearLayout page) {
         List<PortalClient.Score> scores = store.loadScores();
         Logic.GradeStats g = Logic.gradeStats(scores);
         page.addView(gradesSummary(g));
@@ -1318,8 +1542,6 @@ public class MainActivity extends Activity {
         } else {
             for (PortalClient.Score s : scores) page.addView(scoreRow(s));
         }
-        sv.addView(page);
-        return sv;
     }
 
     private View gradesSummary(Logic.GradeStats g) {
@@ -1444,6 +1666,92 @@ public class MainActivity extends Activity {
 
     // ---------- 我的 / 设置页 ----------
 
+    private void addMotionOptions(LinearLayout parent) {
+        PageMotion[] modes = PageMotion.values();
+        TextView[] buttons = new TextView[modes.length];
+        java.util.function.Consumer<PageMotion> highlight = chosen -> {
+            for (int i = 0; i < modes.length; i++) {
+                boolean active = modes[i] == chosen;
+                TextView button = buttons[i];
+                button.setSelected(active);
+                button.setTextColor(active ? Theme.onAccent : Theme.ink2);
+                button.setBackground(roundBg(active ? Theme.accent : Theme.surfaceAlt, 11));
+            }
+        };
+        LinearLayout row = null;
+        for (int i = 0; i < modes.length; i++) {
+            if (i % 3 == 0) {
+                row = new LinearLayout(this);
+                parent.addView(row);
+            }
+            PageMotion mode = modes[i];
+            TextView chip = tv(mode.label, 12.5f, Theme.ink2, false);
+            chip.setGravity(Gravity.CENTER);
+            chip.setPadding(0, dp(10), 0, dp(10));
+            chip.setOnClickListener(v -> {
+                store.setPrefStr("page_motion", mode.name());
+                highlight.accept(mode);
+            });
+            buttons[i] = chip;
+            row.addView(chip, margins(0, WC, 4, 8, 4, 0, 1f));
+        }
+        highlight.accept(PageMotion.selected(store));
+    }
+
+    /** 各栏目共用一个折叠控件，内容在重绘后恢复展开状态。 */
+    private void addSection(ScrollView scroll, LinearLayout page, String key, String title,
+                            java.util.function.Supplier<String> detail, LinearLayout body) {
+        LinearLayout card = cardBox(null);
+        card.setPadding(dp(16), dp(4), dp(16), dp(4));
+        LinearLayout toggle = new LinearLayout(this);
+        toggle.setGravity(Gravity.CENTER_VERTICAL);
+        toggle.setMinimumHeight(dp(50));
+        toggle.addView(tv(title, 14, Theme.ink, true), lp(WC, WC));
+        TextView summary = tv("", 12, Theme.ink3, false);
+        summary.setGravity(Gravity.END);
+        summary.setSingleLine();
+        summary.setEllipsize(TextUtils.TruncateAt.END);
+        toggle.addView(summary, margins(0, WC, 6, 0, 6, 0, 1f));
+        TextView arrow = tv("›", 20, Theme.accentInk, false);
+        arrow.setGravity(Gravity.CENTER);
+        toggle.addView(arrow, lp(dp(22), dp(30)));
+        card.addView(toggle);
+        body.setPadding(0, dp(2), 0, dp(10));
+        card.addView(body);
+        BoolCb expand = open -> {
+            body.setVisibility(open ? View.VISIBLE : View.GONE);
+            summary.setText(open ? "收起" : detail.get());
+            summary.setTextColor(open ? Theme.accentInk : Theme.ink3);
+            toggle.setContentDescription(title + (open ? "，收起" : "，展开，" + detail.get()));
+            arrow.setRotation(open ? -90 : 90);
+        };
+        expand.on(store.prefBool(key, false));
+        toggle.setOnClickListener(v -> {
+            boolean open = body.getVisibility() != View.VISIBLE;
+            store.setPrefBool(key, open);
+            boolean animate = PageMotion.selected(store) != PageMotion.NONE;
+            if (animate) android.transition.TransitionManager.beginDelayedTransition(page,
+                    new android.transition.AutoTransition().setDuration(80));
+            expand.on(open);
+            // 等折叠动画结束，ScrollView 才能取到展开后的可滚动高度。
+            if (open) card.postDelayed(() -> {
+                if (!body.isShown()) return;
+                int top = Math.max(0, card.getTop() - dp(10));
+                int needed = Math.max(0, card.getBottom() + dp(10) - scroll.getHeight());
+                int target = Math.min(top, needed);
+                if (animate) scroll.smoothScrollTo(0, target);
+                else scroll.scrollTo(0, target);
+            }, animate ? 270 : 16);
+        });
+        page.addView(card);
+    }
+
+    private LinearLayout sectionBody() {
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        return body;
+    }
+
     private View buildMe() {
         ScrollView sv = new ScrollView(this);
         applyPageBg(sv);
@@ -1466,8 +1774,11 @@ public class MainActivity extends Activity {
         who.setOrientation(LinearLayout.VERTICAL);
         who.setPadding(dp(12), 0, 0, 0);
         who.addView(tv(nm.isEmpty() ? "已登录" : nm, 17, Theme.ink, true));
-        String uid = client.isLoggedIn() ? client.getUsername() : store.getUsername();
-        who.addView(tv(uid.isEmpty() ? "未登录" : uid, 12, Theme.ink3, false));
+        String number = store.studentNumber();
+        String detail = number.isEmpty() ? (busy ? "识别中…" : "待同步") : number;
+        TextView student = tv("学号  " + detail, 12.5f, Theme.ink2, false);
+        student.setPadding(0, dp(2), 0, 0);
+        who.addView(student);
         row.addView(who, lp(0, WC, 1f));
         acc.addView(row);
 
@@ -1477,18 +1788,14 @@ public class MainActivity extends Activity {
         acc.addView(st);
         TextView note = tv("数据只保存在本机，同步时直连学校教务系统，不经过任何第三方服务器。", 11, Theme.ink3, false);
         note.setPadding(0, dp(3), 0, dp(12));
-        acc.addView(note);
-
-        LinearLayout btns = new LinearLayout(this);
-        btns.setOrientation(LinearLayout.HORIZONTAL);
-        TextView syncBtn = primaryButton("立即同步", v -> sync(true));
-        btns.addView(syncBtn, margins(0, WC, 0, 0, 5, 0, 1f));
+        TextView syncBtn = primaryButton(busy ? "正在同步…" : "立即同步", v -> sync(true));
+        syncBtn.setEnabled(!busy);
+        acc.addView(syncBtn, margins(MP, WC, 0, 12, 0, 0));
         TextView logout = softButton("退出登录", Theme.danger, v ->
                 confirm("退出登录", "将清除本机保存的教务会话，下次需要重新在学校统一身份认证页面登录。教务系统里的数据不受影响。", "退出", () -> {
+                    busy = false;
                     store.clearCredentials();
                     store.clearCookies();
-                    store.setPrefStr("name", "");
-                    client.resetSession();
                     try {
                         CookieManager cm = CookieManager.getInstance();
                         cm.removeAllCookies(null);
@@ -1496,30 +1803,43 @@ public class MainActivity extends Activity {
                     } catch (Exception ignored) { }
                     syncError = "";
                     tab = 0;
-                    week = currentWeek();
+                    week = nearestWeek();
                     showLogin("");
                 }));
-        btns.addView(logout, margins(0, WC, 5, 0, 0, 0, 1f));
-        acc.addView(btns);
         page.addView(acc);
 
         // 学期与周次
-        LinearLayout termCard = cardBox("学期与周次");
-        addDetailRow(termCard, "当前学期", termLabel + " " + termSeason + " · 第 " + currentWeek() + " 周");
-        addDetailRow(termCard, "第 1 周周一", Logic.fmtDate(week1));
+        LinearLayout termCard = sectionBody();
+        String today = currentWeek() > 0 ? "第 " + currentWeek() + " 周" : "非教学周";
+        addDetailRow(termCard, "学期", termTitle() + " · " + today);
+        addDetailRow(termCard, "首周", Logic.fmtDate(week1) + " 周一");
         LinearLayout wb = new LinearLayout(this);
-        wb.setOrientation(LinearLayout.HORIZONTAL);
-        TextView minus = softButton("第 1 周提前一周", Theme.ink2, v -> shiftWeek1(-7));
-        TextView plus = softButton("第 1 周推后一周", Theme.ink2, v -> shiftWeek1(7));
-        wb.addView(minus, margins(0, WC, 0, 8, 5, 0, 1f));
-        wb.addView(plus, margins(0, WC, 5, 8, 0, 0, 1f));
+        wb.addView(softButton("首周提前一周", Theme.ink2, v -> shiftWeek1(-7)),
+                margins(0, WC, 0, 6, 5, 10, 1f));
+        wb.addView(softButton("首周推后一周", Theme.ink2, v -> shiftWeek1(7)),
+                margins(0, WC, 5, 6, 0, 10, 1f));
         termCard.addView(wb);
-        TextView th = tv("用于计算当前周与课表日期；学校校历调整时可在此修正。", 11, Theme.ink3, false);
-        termCard.addView(th);
-        page.addView(termCard);
+        LinearLayout count = new LinearLayout(this);
+        count.setGravity(Gravity.CENTER_VERTICAL);
+        count.addView(tv("学期周数", 14, Theme.ink, false), lp(0, WC, 1f));
+        count.addView(softButton("−", Theme.ink, v -> setTermLength(Math.max(1, lastWeek - 1))), lp(dp(40), dp(40)));
+        TextView length = tv(lastWeek + " 周", 14, Theme.ink, true);
+        length.setGravity(Gravity.CENTER);
+        count.addView(length, lp(dp(64), WC));
+        count.addView(softButton("＋", Theme.ink, v -> setTermLength(lastWeek + 1)), lp(dp(40), dp(40)));
+        termCard.addView(count);
+        String mode = store.prefLong("term_weeks_" + termLabel, 0) == 0 ? "自动" : "手动";
+        termCard.addView(tv(mode + " · 末周 " + Logic.weekRangeText(week1, lastWeek), 12, Theme.ink2, false),
+                margins(MP, WC, 0, 8, 0, 8));
+        termCard.addView(softButton("恢复默认校历和自动周数", Theme.accentInk, v -> {
+            store.setPrefStr("week1_" + termLabel, "");
+            setTermLength(0);
+        }));
+        addSection(sv, page, "term_open", "学期与周次", () -> today + " / 共 " + lastWeek + " 周", termCard);
 
         // 外观
-        LinearLayout look = cardBox("外观");
+        String style = Theme.isGlass() ? "液态玻璃" : Theme.isLine() ? "线稿课表" : "经典";
+        LinearLayout look = sectionBody();
         look.addView(tv("界面风格", 13, Theme.ink, false));
         LinearLayout styles = new LinearLayout(this);
         styles.setOrientation(LinearLayout.HORIZONTAL);
@@ -1539,8 +1859,7 @@ public class MainActivity extends Activity {
             styles.addView(chip, margins(0, WC, 4, 8, 4, 0, 1f));
         }
         look.addView(styles);
-        look.addView(tv("初次安装默认经典网格；液态玻璃：半透明折射卡片与高光描边、午间/晚间分隔带；线稿课表：清爽白底横线。", 10.5f, Theme.ink3, false));
-        look.addView(spacer(6));
+        look.addView(spacer(12));
         look.addView(tv("字体粗细", 13, Theme.ink, false));
         LinearLayout weights = new LinearLayout(this);
         weights.setOrientation(LinearLayout.HORIZONTAL);
@@ -1561,7 +1880,7 @@ public class MainActivity extends Activity {
             weights.addView(chip, margins(0, WC, 4, 8, 4, 0, 1f));
         }
         look.addView(weights);
-        look.addView(spacer(4));
+        look.addView(spacer(12));
         look.addView(tv("主题色", 13, Theme.ink, false));
         LinearLayout chips = new LinearLayout(this);
         chips.setOrientation(LinearLayout.HORIZONTAL);
@@ -1581,8 +1900,13 @@ public class MainActivity extends Activity {
             chips.addView(chip, margins(0, WC, 5, 8, 5, 0, 1f));
         }
         look.addView(chips);
-        look.addView(switchRow("换页过渡动画", "切换页签时平滑滑动淡入淡出", store.prefBool("page_anim", true),
-                v -> store.setPrefBool("page_anim", v)));
+        look.addView(spacer(12));
+        look.addView(tv("换页动画", 13, Theme.ink, false));
+        look.addView(tv("切换周次和页签时生效。翻周时往回拖即可取消。", 11, Theme.ink3, false));
+        addMotionOptions(look);
+        look.addView(spacer(6));
+        look.addView(switchRow("简约课表", "保留上课时间和中午、下午的放学时间。", store.prefBool("compact_schedule", true),
+                v -> store.setPrefBool("compact_schedule", v)));
         look.addView(switchRow("深色模式", "夜间使用更护眼", store.prefBool("dark", false), v -> {
             store.setPrefBool("dark", v);
             applyTheme();
@@ -1592,15 +1916,14 @@ public class MainActivity extends Activity {
                 v -> store.setPrefBool("show_teacher", v)));
         look.addView(switchRow("课表中显示考试", "把本学期的考试按时间画进周课表", store.prefBool("show_exam", true),
                 v -> store.setPrefBool("show_exam", v)));
-        page.addView(look);
+        addSection(sv, page, "appearance_open", "外观", () -> style + " · " + PageMotion.selected(store).label, look);
 
         // 数据与隐私
-        LinearLayout data = cardBox("数据与隐私");
+        LinearLayout data = sectionBody();
+        data.addView(note);
         int[] cnt = store.counts();
         data.addView(tv("本地缓存：" + cnt[0] + " 门课程 · " + cnt[1] + " 场考试 · " + cnt[2] + " 条成绩", 13, Theme.ink, false));
-        TextView dn = tv("课表、成绩、考试与调课记录仅保存在本机 SQLite，不上传任何服务器。", 11, Theme.ink3, false);
-        dn.setPadding(0, dp(4), 0, dp(10));
-        data.addView(dn);
+        data.addView(spacer(10));
         LinearLayout db = new LinearLayout(this);
         db.setOrientation(LinearLayout.HORIZONTAL);
         TextView clearChanges = softButton("清空调课记录", Theme.ink2, v ->
@@ -1617,10 +1940,11 @@ public class MainActivity extends Activity {
         db.addView(clearChanges, margins(0, WC, 0, 0, 5, 0, 1f));
         db.addView(clearCache, margins(0, WC, 5, 0, 0, 0, 1f));
         data.addView(db);
-        page.addView(data);
+        data.addView(logout, margins(MP, WC, 0, 10, 0, 0));
+        addSection(sv, page, "data_open", "数据与隐私", () -> "缓存与账号", data);
 
         // 更新
-        LinearLayout update = cardBox("更新");
+        LinearLayout update = sectionBody();
         addDetailRow(update, "当前版本", "柳课 " + versionLabel());
         final boolean hasNew = !latestVersion.isEmpty() && Logic.compareVersion(latestVersion, versionLabel()) > 0;
         if (hasNew) addDetailRow(update, "最新版本", "v" + latestVersion + " · 可更新");
@@ -1639,12 +1963,14 @@ public class MainActivity extends Activity {
         ub.addView(goUpdate, margins(0, WC, 0, 0, 5, 0, 1f));
         ub.addView(copyLink, margins(0, WC, 5, 0, 0, 0, 1f));
         update.addView(ub);
-        page.addView(update);
+
 
         TextView about = tv("柳课 " + versionLabel() + " · 为柳州职业技术大学制作\n非官方工具，课表 / 考试 / 成绩来自学校教务系统，仅供个人学习使用。", 11, Theme.ink3, false);
         about.setGravity(Gravity.CENTER);
         about.setPadding(dp(18), dp(10), dp(18), 0);
-        page.addView(about);
+        update.addView(about);
+        addSection(sv, page, "update_open", "更新与关于",
+                () -> hasNew ? "发现新版本" : "v" + versionLabel(), update);
 
         sv.addView(page);
         return sv;
@@ -1668,7 +1994,7 @@ public class MainActivity extends Activity {
             PortalClient.LatestVersion lv = null;
             String err = "";
             try {
-                lv = client.checkLatestVersion();
+                lv = updateClient.checkLatestVersion();
             } catch (Exception e) {
                 err = e.getMessage() == null ? "网络异常" : e.getMessage();
             }
@@ -1691,7 +2017,7 @@ public class MainActivity extends Activity {
                 latestVersion = flv.version;
                 latestFileName = flv.fileName;
                 if (Logic.compareVersion(flv.version, versionLabel()) > 0) {
-                    if (tab == 4 && content != null) renderTab();
+                    if (tab == TAB_ME && content != null) renderTab();
                     confirm("发现新版本 v" + flv.version,
                             "云盘里有新安装包 " + flv.fileName + "（当前版本 " + versionLabel() + "）。\n前往云盘下载后覆盖安装即可，本机缓存和登录状态会保留。",
                             "前往下载", this::openUpdatePage);
@@ -1709,7 +2035,7 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             PortalClient.LatestVersion lv = null;
             try {
-                lv = client.checkLatestVersion();
+                lv = updateClient.checkLatestVersion();
             } catch (Exception ignored) { }
             final PortalClient.LatestVersion flv = lv;
             ui.post(() -> {
@@ -1723,7 +2049,7 @@ public class MainActivity extends Activity {
                         Toast.makeText(this, "发现新版本 v" + flv.version + "，可到「我的 → 更新」查看", Toast.LENGTH_LONG).show();
                     }
                 }
-                if (tab == 4 && content != null && !busy) renderTab();
+                if (tab == TAB_ME && content != null && !busy) renderTab();
             });
         }).start();
     }
@@ -1749,7 +2075,19 @@ public class MainActivity extends Activity {
     private void shiftWeek1(int days) {
         week1 = Logic.addDays(week1, days);
         store.setPrefStr("week1_" + termLabel, Logic.fmtDate(week1));
-        week = currentWeek();
+        applyCalendar();
+    }
+
+    private void setTermLength(int length) {
+        if (length < 0 || length > 30) return;
+        store.setPrefLong("term_weeks_" + termLabel, length);
+        applyCalendar();
+    }
+
+    private void applyCalendar() {
+        refreshTerm();
+        week = nearestWeek();
+        TodayWidget.refresh(this);
         renderTab();
     }
 
@@ -1783,7 +2121,6 @@ public class MainActivity extends Activity {
     }
 
     private String displayName() {
-        if (!client.getName().isEmpty()) return client.getName();
         return store.prefStr("name", "");
     }
 
@@ -1836,52 +2173,60 @@ public class MainActivity extends Activity {
         if (busy || silentRunning) return;
         busy = true;
         syncError = "";
+        final String syncTerm = termLabel, syncYear = termXnm, syncSeason = termXqm;
         final String cookies = store.getCookies();
-        if (tab == 4 && content != null) renderTab();
+        if (tab == TAB_ME && content != null) renderTab();
 
         new Thread(() -> {
             try {
                 if (cookies.isEmpty()) {
                     throw new PortalClient.PortalException("登录状态已失效，请重新登录");
                 }
+                PortalClient client = new PortalClient();
                 client.setCookies(cookies);
-                List<PortalClient.Course> courses = client.fetchTimetable(termXnm, termXqm);
+                List<PortalClient.Course> courses = client.fetchTimetable(syncYear, syncSeason);
 
                 List<PortalClient.Score> scores = null;
                 try {
-                    scores = client.fetchScores(termXnm, termXqm);
+                    scores = client.fetchScores(syncYear, syncSeason);
                 } catch (Exception ignored) { }
                 List<PortalClient.Exam> exams = null;
                 try {
-                    exams = client.fetchExams(termXnm, termXqm);
+                    exams = client.fetchExams(syncYear, syncSeason);
                 } catch (Exception ignored) { }
                 List<PortalClient.Notice> notices = null;
                 try {
                     notices = client.fetchNotices();
                 } catch (Exception ignored) { }
 
-                if (!client.getName().isEmpty()) store.setPrefStr("name", client.getName());
+                client.completeStudentProfile();
+                if (!cookies.equals(store.getCookies())) return;
 
                 // 与上次基准课表对比，记录调课变动
-                List<PortalClient.Course> oldList = Store.coursesFromJson(store.getBaseline(termLabel));
+                List<PortalClient.Course> oldList = Store.coursesFromJson(store.getBaseline(syncTerm));
                 int added = 0;
                 if (!oldList.isEmpty()) {
                     List<String[]> diff = Logic.diffCourses(oldList, courses);
-                    for (String[] d : diff) store.addChange(termLabel, d[0], d[1], d[2]);
+                    for (String[] d : diff) store.addChange(syncTerm, d[0], d[1], d[2]);
                     added = diff.size();
                 }
-                store.setBaseline(termLabel, Store.coursesJson(courses));
-                store.saveCourses(termLabel, courses);
-                if (scores != null) store.saveScores(termLabel, scores);
-                if (exams != null) store.saveExams(termLabel, exams);
+                store.setBaseline(syncTerm, Store.coursesJson(courses));
+                store.saveCourses(syncTerm, courses);
+                if (scores != null) store.saveScores(syncTerm, scores);
+                if (exams != null) store.saveExams(syncTerm, exams);
                 if (notices != null) store.saveNotices(notices);
                 store.setPrefLong("last_sync", System.currentTimeMillis());
 
                 final int diffCount = added;
                 final int courseCount = courses.size();
                 ui.post(() -> {
+                    if (!cookies.equals(store.getCookies())) return;
                     busy = false;
+                    store.saveStudentProfile(client.getName(), client.getUsername());
                     syncError = "";
+                    lastWeek = store.semesterLength(termLabel, week1);
+                    week = clampWeek(week);
+                    lastToday = currentWeek();
                     TodayWidget.refresh(this);
                     renderTab();
                     if (manual || diffCount > 0) {
@@ -1894,12 +2239,13 @@ public class MainActivity extends Activity {
             } catch (Exception e) {
                 final String msg = e.getMessage() == null ? "同步失败，请检查网络" : e.getMessage();
                 ui.post(() -> {
+                    if (!cookies.equals(store.getCookies())) return;
                     busy = false;
                     final boolean authIssue = msg.contains("登录状态") || msg.contains("未返回课程数据");
                     if (authIssue && !reloginTried) {
                         // 教务会话过期：先用 CAS 的 7 天票据静默续期，成功则无感重试，失败才回登录页
                         syncError = "正在恢复登录状态…";
-                        if (tab == 4 && content != null) renderTab();
+                        if (tab == TAB_ME && content != null) renderTab();
                         silentRelogin(() -> {
                             syncError = "";
                             sync(manual, true);
@@ -1919,11 +2265,10 @@ public class MainActivity extends Activity {
     private void handleSyncFail(String msg) {
         if (msg.contains("登录状态") || msg.contains("未返回课程数据")) {
             store.clearCookies();
-            client.resetSession();
             tab = 0;
             showLogin("登录已过期，请重新在学校统一身份认证页面登录");
         } else {
-            if (tab == 4) renderTab();
+            if (tab == TAB_ME) renderTab();
             Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
         }
     }

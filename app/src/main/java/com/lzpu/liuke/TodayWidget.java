@@ -38,16 +38,15 @@ public class TodayWidget extends AppWidgetProvider {
             Calendar now = Calendar.getInstance();
             String[] t = Logic.termFor(now);
             String label = t[2];
-            String w1s = store.prefStr("week1_" + label, "");
-            Calendar week1 = Logic.parseDate(w1s);
-            if (week1 == null) week1 = Logic.defaultWeek1(t[0], t[1]);
-            int week = Logic.weekOf(week1, now);
+            Calendar week1 = store.semesterStart(t);
+            int lastWeek = store.semesterLength(label, week1);
+            int week = Logic.teachingWeek(week1, now, lastWeek);
             int dow = Logic.dayOfWeek(now);
 
             List<PortalClient.Course> all = store.loadCourses(label);
             List<PortalClient.Course> today = new ArrayList<>();
             for (PortalClient.Course c : all) {
-                if (c.day == dow && (c.weeks.isEmpty() || c.weeks.contains(week))) today.add(c);
+                if (week > 0 && c.day == dow && (c.weeks.isEmpty() || c.weeks.contains(week))) today.add(c);
             }
             java.util.Collections.sort(today, new java.util.Comparator<PortalClient.Course>() {
                 @Override
@@ -57,12 +56,12 @@ public class TodayWidget extends AppWidgetProvider {
             });
 
             sb.append((now.get(Calendar.MONTH) + 1)).append("月").append(now.get(Calendar.DAY_OF_MONTH))
-                    .append("日 ").append(Logic.WEEKDAYS[dow - 1]).append(" · 第").append(week).append("周\n");
+                    .append("日 ").append(Logic.WEEKDAYS[dow - 1]).append(week > 0 ? " · 第" + week + "周\n" : " · 非教学周\n");
             if (all.isEmpty()) {
                 sb.append("还没有课表数据\n打开柳课登录教务并同步");
             } else if (today.isEmpty()) {
                 sb.append("今天没有课");
-                Logic.NextInfo ni = Logic.nextClass(all, week1, now);
+                Logic.NextInfo ni = Logic.nextClass(all, week1, now, lastWeek);
                 if (ni != null && ni.offsetDays > 0) {
                     sb.append("\n下一节：").append(ni.offsetDays == 1 ? "明天" : Logic.WEEKDAYS[Logic.dayOfWeek(Logic.addDays(now, ni.offsetDays)) - 1])
                             .append(" ").append(ni.course.name);

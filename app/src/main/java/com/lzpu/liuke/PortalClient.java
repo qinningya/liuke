@@ -1,7 +1,5 @@
 package com.lzpu.liuke;
 
-import android.util.Log;
-
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -67,6 +65,8 @@ public class PortalClient {
 
     public void resetSession() {
         cookieJar.clear();
+        username = "";
+        name = "";
     }
 
     /** 用 WebView 登录成功后取到的教务 Cookie 初始化会话（只保留 zfjw 域）。 */
@@ -247,7 +247,6 @@ public class PortalClient {
         username = key.group(1);
         Matcher nm = Pattern.compile("id=\"xm\"[^>]*value=\"([^\"]+)\"").matcher(res.body);
         name = nm.find() ? unescape(nm.group(1)) : "";
-        Log.i("LiuKe", "logged in as " + username + " (" + name + ")");
     }
 
     public boolean isLoggedIn() { return !username.isEmpty(); }
@@ -258,9 +257,78 @@ public class PortalClient {
         request("POST", MENU_SET, form, CHECK);
     }
 
+    // 仅采用教务返回的学生字段，不把手机号、任课教师或课程编号作为学号。
+    static String studentNumber(String text) {
+        String value = clean(text);
+        return value.matches("(?=.*[0-9])[A-Za-z0-9]{6,20}") ? value : "";
+    }
+
+    private static String numberFrom(JSONObject data) {
+        if (data == null) return "";
+        for (String key : new String[]{"XH", "xh", "XH_ID", "xh_id", "xhId", "studentNo"}) {
+            String number = studentNumber(data.optString(key, ""));
+            if (!number.isEmpty()) return number;
+        }
+        return "";
+    }
+
+    // 部分学期的课表只在个人信息或教务页面中提供学号。
+    void readStudentProfile(String body, String page) {
+        try {
+            JSONObject root = new JSONObject(body);
+            JSONObject info = root.optJSONObject("xsxx");
+            if (info == null) info = root.optJSONObject("XSXX");
+            if (info != null) {
+                name = clean(firstNonEmpty(info.optString("XM", ""), info.optString("xm", "")));
+                if ("null".equalsIgnoreCase(name)) name = "";
+            }
+            username = firstNonEmpty(numberFrom(info), numberFrom(root));
+        } catch (Exception ignored) { }
+        if (username.isEmpty()) readStudentPage(page);
+    }
+
+    private void readStudentPage(String html) {
+        if (html == null || html.contains("casLoginForm")) return;
+        Matcher inputs = HIDDEN_INPUT.matcher(html);
+        String account = "";
+        while (inputs.find()) {
+            String tag = inputs.group();
+            String id = firstNonEmpty(attr(tag, "id"), attr(tag, "name"));
+            if ("xh".equalsIgnoreCase(id) || "xh_id".equalsIgnoreCase(id)) {
+                String value = studentNumber(attr(tag, "value"));
+                if (!value.isEmpty()) {
+                    username = value;
+                    return;
+                }
+            } else if ("sessionUserKey".equalsIgnoreCase(id)) {
+                account = studentNumber(attr(tag, "value"));
+            }
+        }
+        if (username.isEmpty()) username = account;
+    }
+
+    void readStudentRows(JSONArray rows) {
+        if (!username.isEmpty() || rows == null) return;
+        for (int i = 0; i < rows.length(); i++) {
+            String number = numberFrom(rows.optJSONObject(i));
+            if (!number.isEmpty()) {
+                username = number;
+                return;
+            }
+        }
+    }
+
+    public void completeStudentProfile() {
+        if (!username.isEmpty()) return;
+        try {
+            Resp menu = request("GET", CHECK, null, KB_PAGE);
+            if (menu.url.startsWith(PORTAL + "/")) readStudentPage(menu.body);
+        } catch (PortalException ignored) { }
+    }
+
     public List<Course> fetchTimetable(String xnm, String xqm) throws PortalException {
         activate("N2151");
-        request("GET", KB_PAGE, null, CHECK);
+        Resp page = request("GET", KB_PAGE, null, CHECK);
         Map<String, String> form = new LinkedHashMap<>();
         form.put("xnm", xnm);
         form.put("xqm", xqm);
@@ -272,17 +340,9 @@ public class PortalClient {
         if (r.body.contains("casLoginForm") || r.body.contains("统一身份认证")) {
             throw new PortalException("登录状态已失效，请重新登录");
         }
-        try {
-            JSONObject xsxx = new JSONObject(r.body).optJSONObject("xsxx");
-            if (xsxx != null) {
-                if (!xsxx.optString("XM", "").isEmpty()) name = clean(xsxx.optString("XM"));
-                if (username.isEmpty()) {
-                    String xh = firstNonEmpty(xsxx.optString("XH"), xsxx.optString("xh_id"), xsxx.optString("xh"));
-                    if (!xh.isEmpty()) username = clean(xh);
-                }
-            }
-        } catch (Exception ignored) { }
+        readStudentProfile(r.body, page.url.startsWith(PORTAL + "/") ? page.body : "");
         JSONArray list = optArray(r.body, "kbList");
+        readStudentRows(list);
         List<Course> out = new ArrayList<>();
         Set<String> seen = new HashSet<>();
         for (int i = 0; i < list.length(); i++) {
@@ -337,6 +397,7 @@ public class PortalClient {
         form.put("sord", "asc");
         Resp r = request("POST", CJ_API, form, CJ_PAGE);
         JSONArray items = optArray(r.body, "items");
+        readStudentRows(items);
         List<Score> out = new ArrayList<>();
         for (int i = 0; i < items.length(); i++) {
             JSONObject o = items.optJSONObject(i);
@@ -373,6 +434,7 @@ public class PortalClient {
         form.put("time", "1");
         Resp r = request("POST", PORTAL + KS_PATH, form, CHECK);
         JSONArray items = optArray(r.body, "items");
+        readStudentRows(items);
         List<Exam> out = new ArrayList<>();
         for (int i = 0; i < items.length(); i++) {
             JSONObject o = items.optJSONObject(i);
@@ -412,6 +474,29 @@ public class PortalClient {
         }
     }
 
+    // 按教务首页实际地址解析相对链接，同时兼容旧缓存里重复的 /xtgl/。
+    static String noticeUrl(String href) {
+        if (href == null) return "";
+        String link = unescape(href).trim();
+        if (link.isEmpty() || link.startsWith("#")) return "";
+        if (link.startsWith("xtgl/")) link = "/" + link;
+        try {
+            URL u = new URL(new URL(NEWS_API), link);
+            if (!"http".equals(u.getProtocol()) && !"https".equals(u.getProtocol())) return "";
+            String host = u.getHost().toLowerCase(Locale.ROOT);
+            if (u.getUserInfo() != null || link.contains("\\")) return "";
+            if (!host.equals("lzzy.net") && !host.endsWith(".lzzy.net")
+                    && !host.equals("lzpu.edu.cn") && !host.endsWith(".lzpu.edu.cn")) return "";
+            String url = u.toExternalForm();
+            if ("zfjw.lzzy.net".equals(host) && u.getPath().startsWith("/xtgl/xtgl/")) {
+                url = url.replaceFirst("/xtgl/xtgl/", "/xtgl/");
+            }
+            return url;
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
     public List<Notice> fetchNotices() throws PortalException {
         Resp r = request("GET", NEWS_API, null, CHECK);
         List<Notice> out = new ArrayList<>();
@@ -422,8 +507,8 @@ public class PortalClient {
             String title = stripTags(m.group(3));
             if (href == null || href.startsWith("javascript:") || "#".equals(href)) continue;
             if (title.length() < 6 || title.length() > 120) continue;
-            String url = href.startsWith("http") ? href : PORTAL + "/xtgl/" + href.replaceFirst("^/+", "");
-            if (!seen.add(url)) continue;
+            String url = noticeUrl(href);
+            if (url.isEmpty() || !seen.add(url)) continue;
             Notice n = new Notice();
             n.title = title;
             n.url = url;
