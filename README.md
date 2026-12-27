@@ -15,6 +15,26 @@
 
 2026 年秋季学期的第 1 周从 8 月 31 日开始，12 月 21 日至 27 日为第 17 周。应用与桌面组件共用学期设置。
 
+## 应用内更新
+
+「我的 → 更新与关于 → GitHub 检查更新」会依次请求：
+
+1. GitHub Releases API：`https://api.github.com/repos/qinningya/liuke/releases/latest`
+2. 静态版本文件 `version.json`（raw.githubusercontent.com 主源、jsDelivr 备源）
+
+发现新版本后弹窗提供「取消 / 更新下载」，点击后在应用内下载并实时显示进度，完成后自动调起系统安装器覆盖安装，保留本机缓存与登录状态。
+
+`version.json` 字段说明：
+
+| 字段 | 说明 |
+| --- | --- |
+| `version` | 最新版本号，例如 `1.5.3` |
+| `url` | Releases 页面地址 |
+| `apk` | APK 直链（优先下载） |
+| `apkRaw` | APK 备用直链（主源失败时自动切换） |
+
+当前版本安装包放在 `dist/liuke-1.5.3.apk`。发布新版本时：更新 `versionCode` / `versionName` 并构建 APK → 将 APK 放入 `dist/` → 更新 `version.json` 的 `version` 与 `apk` / `apkRaw` 链接 → 推送到 `main`。
+
 ## 本地构建
 
 需要 JDK 17、Android SDK 34 和 Build Tools 34.0.0。配置 `ANDROID_HOME` 或在本地 `local.properties` 中指定 `sdk.dir`。项目自带 Gradle 8.7 Wrapper。

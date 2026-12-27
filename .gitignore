@@ -22,6 +22,7 @@ keystore.properties
 *.apk
 *.apk.idsig
 *.aab
+!dist/*.apk
 
 # OS / logs
 .DS_Store

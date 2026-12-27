@@ -1,5 +1,6 @@
 {
-  "version": "1.5.2",
+  "version": "1.5.3",
   "url": "https://github.com/qinningya/liuke/releases",
-  "apk": "https://github.com/qinningya/liuke/releases/latest"
+  "apk": "https://cdn.jsdelivr.net/gh/qinningya/liuke@main/dist/liuke-1.5.3.apk",
+  "apkRaw": "https://raw.githubusercontent.com/qinningya/liuke/main/dist/liuke-1.5.3.apk"
 }
