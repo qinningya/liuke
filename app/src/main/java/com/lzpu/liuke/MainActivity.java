@@ -1963,6 +1963,7 @@ public class MainActivity extends Activity {
         ub.addView(goUpdate, margins(0, WC, 0, 0, 5, 0, 1f));
         ub.addView(copyLink, margins(0, WC, 5, 0, 0, 0, 1f));
         update.addView(ub);
+        GithubUpdate.addRow(this, update);
 
 
         TextView about = tv("柳课 " + versionLabel() + " · 为柳州职业技术大学制作\n非官方工具，课表 / 考试 / 成绩来自学校教务系统，仅供个人学习使用。", 11, Theme.ink3, false);

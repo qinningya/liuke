@@ -1,0 +1,422 @@
+package com.lzpu.liuke;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.Canvas;
+import android.graphics.ColorFilter;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.Rect;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * 柳课 GitHub 更新通道：
+ * 对接 https://github.com/qinningya/liuke 的 Releases API，
+ * 失败时回退到 main 分支的静态 version.json。
+ * 零第三方依赖，直接注入 1.5.2 协作包使用。
+ */
+public final class GithubUpdate {
+    public static final String REPO = "qinningya/liuke";
+    public static final String RELEASES_API = "https://api.github.com/repos/" + REPO + "/releases/latest";
+    public static final String RELEASES_PAGE = "https://github.com/" + REPO + "/releases";
+    public static final String VERSION_JSON = "https://raw.githubusercontent.com/" + REPO + "/main/version.json";
+    public static final String VERSION_JSON_CDN = "https://cdn.jsdelivr.net/gh/" + REPO + "@main/version.json";
+
+    // GitHub Octocat 官方 24x24 图标路径
+    private static final String OCTOCAT_PATH =
+            "M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 "
+                    + "0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 "
+                    + "3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 "
+                    + "1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 "
+                    + "0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23 "
+                    + ".96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23 "
+                    + ".645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92 "
+                    + ".42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 "
+                    + "22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12";
+
+    private static final Pattern NUM = Pattern.compile("[a-zA-Z]|-?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?");
+    private static final Pattern VER = Pattern.compile("(\\d+(?:\\.\\d+)+)");
+
+    private GithubUpdate() { }
+
+    /** 在「我的 → 更新与关于」卡片里追加一行 GitHub 检查更新入口。 */
+    public static void addRow(final Activity act, LinearLayout card) {
+        if (act == null || card == null) return;
+
+        LinearLayout row = new LinearLayout(act);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(act, 2), dp(act, 4), dp(act, 2), dp(act, 2));
+
+        final TextView btn = new TextView(act);
+        btn.setText("GitHub 检查更新");
+        btn.setTextSize(12.5f);
+        btn.setTextColor(color("accentInk", 0xFF1F8A6B));
+        btn.setTypeface(null, android.graphics.Typeface.BOLD);
+        btn.setGravity(Gravity.CENTER_VERTICAL);
+        btn.setPadding(dp(act, 10), dp(act, 7), dp(act, 12), dp(act, 7));
+        Drawable icon = new GithubIcon(act);
+        int iconSize = dp(act, 17);
+        icon.setBounds(0, 0, iconSize, iconSize);
+        btn.setCompoundDrawables(icon, null, null, null);
+        btn.setCompoundDrawablePadding(dp(act, 7));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(color("surfaceAlt", 0xFFE8EEEC));
+        bg.setCornerRadius(dp(act, 10));
+        bg.setStroke(Math.max(1, dp(act, 0.8f)), color("accent", 0xFF1F8A6B));
+        btn.setBackground(bg);
+        btn.setOnClickListener(v -> check(act, btn, statusOf(row)));
+        row.addView(btn, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        final TextView status = new TextView(act);
+        status.setId(0x7FFF1024);
+        status.setText("GitHub Releases");
+        status.setTextSize(10.5f);
+        status.setTextColor(color("ink3", 0xFF66726D));
+        status.setPadding(dp(act, 10), dp(act, 4), dp(act, 2), dp(act, 4));
+        status.setOnClickListener(v -> openUrl(act, RELEASES_PAGE));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        slp.gravity = Gravity.END;
+        row.addView(status, slp);
+
+        card.addView(row);
+    }
+
+    private static int dp(Activity act, float v) {
+        return Math.round(act.getResources().getDisplayMetrics().density * v);
+    }
+
+    private static int color(String field, int fallback) {
+        try {
+            return Class.forName("com.lzpu.liuke.Theme").getField(field).getInt(null);
+        } catch (Exception e) {
+            return fallback;
+        }
+    }
+
+    private static boolean dark() {
+        try {
+            return Class.forName("com.lzpu.liuke.Theme").getField("dark").getBoolean(null);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** 与 Logic.compareVersion 一致的数字段版本比较。 */
+    private static int compareVersion(String a, String b) {
+        String[] x = (a == null ? "" : a).replaceAll("[^0-9.]", "").split("\\.");
+        String[] y = (b == null ? "" : b).replaceAll("[^0-9.]", "").split("\\.");
+        int n = Math.max(x.length, y.length);
+        for (int i = 0; i < n; i++) {
+            int xi = 0, yi = 0;
+            try { xi = i < x.length && !x[i].isEmpty() ? Integer.parseInt(x[i]) : 0; } catch (Exception ignored) { }
+            try { yi = i < y.length && !y[i].isEmpty() ? Integer.parseInt(y[i]) : 0; } catch (Exception ignored) { }
+            if (xi != yi) return xi > yi ? 1 : -1;
+        }
+        return 0;
+    }
+
+    private static TextView statusOf(LinearLayout row) {
+        Object tag = row.getTag();
+        if (tag instanceof TextView) return (TextView) tag;
+        for (int i = 0; i < row.getChildCount(); i++) {
+            View c = row.getChildAt(i);
+            if (c instanceof TextView && c.getId() == 0x7FFF1024) {
+                row.setTag(c);
+                return (TextView) c;
+            }
+        }
+        return null;
+    }
+
+    private static void check(final Activity act, final TextView btn, final TextView status) {
+        final Handler ui = new Handler(Looper.getMainLooper());
+        btn.setEnabled(false);
+        btn.setText("GitHub 检测中…");
+        new Thread(() -> {
+            Result r = fetchLatest();
+            ui.post(() -> {
+                btn.setEnabled(true);
+                btn.setText("GitHub 检查更新");
+                if (r == null || r.error != null) {
+                    String err = r == null ? "未知错误" : r.error;
+                    if (status != null) status.setText("检测失败 · 打开 Releases");
+                    boolean noRelease = err.contains("404") || err.contains("尚未发布");
+                    Toast.makeText(act, noRelease
+                                    ? "GitHub 尚未发布 Release 或 version.json，点右侧可直接打开 Releases"
+                                    : "GitHub 检查失败：" + err + "，点右侧可直接打开 Releases",
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                String cur = versionOf(act);
+                if (compareVersion(r.version, cur) > 0) {
+                    if (status != null) status.setText("发现新版本 v" + r.version);
+                    showDialog(act, r.version, cur, r.url);
+                } else {
+                    if (status != null) status.setText("已是最新 v" + cur);
+                    Toast.makeText(act, "GitHub 上已是最新版本 v" + cur, Toast.LENGTH_SHORT).show();
+                }
+            });
+        }).start();
+    }
+
+    private static void showDialog(Activity act, String latest, String cur, String url) {
+        try {
+            AlertDialog.Builder b = new AlertDialog.Builder(act, dark()
+                    ? android.R.style.Theme_Material_Dialog
+                    : android.R.style.Theme_Material_Light_Dialog);
+            b.setTitle("发现新版本 v" + latest);
+            b.setMessage("GitHub Releases 已发布新版本。\n当前版本：v" + cur + "\n最新版本：v" + latest
+                    + "\n\n覆盖安装即可，本机缓存与登录状态会保留。");
+            b.setPositiveButton("前往下载", (d, w) -> openUrl(act, url));
+            b.setNegativeButton("稍后", null);
+            b.show();
+        } catch (Exception ignored) {
+            Toast.makeText(act, "发现新版本 v" + latest + "，前往 GitHub Releases 下载", Toast.LENGTH_LONG).show();
+            openUrl(act, url);
+        }
+    }
+
+    private static String versionOf(Activity act) {
+        try {
+            return act.getPackageManager().getPackageInfo(act.getPackageName(), 0).versionName;
+        } catch (PackageManager.NameNotFoundException e) {
+            return "0.0.0";
+        }
+    }
+
+    private static void openUrl(Activity act, String url) {
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url == null ? RELEASES_PAGE : url));
+            i.addCategory(Intent.CATEGORY_BROWSABLE);
+            act.startActivity(i);
+        } catch (Exception e) {
+            Toast.makeText(act, "无法打开浏览器：" + url, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private static Result fetchLatest() {
+        Result release = tryReleasesApi();
+        if (release != null && release.version != null && !release.version.isEmpty()) return release;
+        Result json = tryStaticJson();
+        if (json != null && json.version != null && !json.version.isEmpty()) return json;
+        if (release != null && release.error != null && json != null && json.error != null) return json;
+        return release != null ? release : json;
+    }
+
+    private static Result tryReleasesApi() {
+        try {
+            String body = get(RELEASES_API, "application/vnd.github+json");
+            JSONObject o = new JSONObject(body);
+            String tag = o.optString("tag_name", "");
+            String name = o.optString("name", "");
+            String url = o.optString("html_url", RELEASES_PAGE);
+            String ver = parseVersion(tag);
+            if (ver.isEmpty()) ver = parseVersion(name);
+            JSONArray assets = o.optJSONArray("assets");
+            if (assets != null) {
+                for (int i = 0; i < assets.length(); i++) {
+                    JSONObject a = assets.optJSONObject(i);
+                    if (a == null) continue;
+                    String dn = a.optString("name", "");
+                    if (dn.toLowerCase().endsWith(".apk")) {
+                        String du = a.optString("browser_download_url", "");
+                        if (!du.isEmpty()) url = du;
+                        if (ver.isEmpty()) ver = parseVersion(dn);
+                        break;
+                    }
+                }
+            }
+            Result r = new Result();
+            r.version = ver;
+            r.url = url;
+            if (ver.isEmpty()) r.error = "未找到版本号";
+            return r;
+        } catch (Exception e) {
+            Result r = new Result();
+            String msg = e.getMessage() == null ? "网络异常" : e.getMessage();
+            if (msg.contains("404")) msg = "尚未发布 Release (HTTP 404)";
+            r.error = msg;
+            return r;
+        }
+    }
+
+    private static Result tryStaticJson() {
+        String[] urls = { VERSION_JSON, VERSION_JSON_CDN };
+        Result last = null;
+        for (String u : urls) {
+            try {
+                String body = get(u, "application/json");
+                JSONObject o = new JSONObject(body);
+                Result r = new Result();
+                r.version = parseVersion(o.optString("version", ""));
+                String url = o.optString("url", "");
+                if (url.isEmpty()) url = o.optString("html_url", "");
+                if (url.isEmpty()) url = o.optString("apk", "");
+                r.url = url.isEmpty() ? RELEASES_PAGE : url;
+                if (r.version.isEmpty()) r.error = "version.json 缺少 version 字段";
+                else return r;
+                last = r;
+            } catch (Exception e) {
+                last = new Result();
+                last.error = e.getMessage() == null ? "网络异常" : e.getMessage();
+            }
+        }
+        return last;
+    }
+
+    private static String parseVersion(String s) {
+        if (s == null) return "";
+        Matcher m = VER.matcher(s);
+        return m.find() ? m.group(1) : "";
+    }
+
+    private static String get(String urlStr, String accept) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(urlStr).openConnection();
+        c.setRequestMethod("GET");
+        c.setConnectTimeout(8000);
+        c.setReadTimeout(8000);
+        c.setRequestProperty("Accept", accept);
+        c.setRequestProperty("User-Agent", "liuke-android");
+        try {
+            int code = c.getResponseCode();
+            if (code < 200 || code >= 300) throw new Exception("HTTP " + code);
+            BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = br.readLine()) != null) sb.append(line).append('\n');
+            br.close();
+            return sb.toString();
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    private static final class Result {
+        String version = "";
+        String url = RELEASES_PAGE;
+        String error = null;
+    }
+
+    /** GitHub Octocat 矢量图标：深色圆形底 + 白色猫剪影（深色主题反色）。 */
+    private static final class GithubIcon extends Drawable {
+        private final Path path = parse(OCTOCAT_PATH);
+        private final Paint bg = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint fg = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        GithubIcon(android.content.Context ctx) {
+            bg.setColor(dark() ? 0xFFE8EEF2 : 0xFF24292F);
+            fg.setColor(dark() ? 0xFF24292F : 0xFFFFFFFF);
+            fg.setStyle(Paint.Style.FILL);
+        }
+
+        @Override
+        public void draw(Canvas c) {
+            Rect b = getBounds();
+            float s = Math.min(b.width(), b.height());
+            float cx = b.centerX(), cy = b.centerY();
+            c.drawCircle(cx, cy, s / 2f, bg);
+            float pad = s * 0.16f;
+            c.save();
+            c.translate(cx - s / 2f + pad, cy - s / 2f + pad);
+            float scale = (s - 2 * pad) / 24f;
+            c.scale(scale, scale);
+            c.drawPath(path, fg);
+            c.restore();
+        }
+
+        @Override public void setAlpha(int alpha) { bg.setAlpha(alpha); fg.setAlpha(alpha); }
+        @Override public void setColorFilter(ColorFilter cf) { bg.setColorFilter(cf); fg.setColorFilter(cf); }
+        @Override public int getOpacity() { return android.graphics.PixelFormat.OPAQUE; }
+    }
+
+    /** 极简 SVG path 解析器：支持 M/mL/l/H/h/V/v/C/c/Q/q/Z/z，用于绘制 Octocat。 */
+    private static Path parse(String d) {
+        Path p = new Path();
+        Matcher m = NUM.matcher(d);
+        List<String> tk = new ArrayList<>();
+        while (m.find()) tk.add(m.group());
+        float cx = 0, cy = 0, sx = 0, sy = 0;
+        char cmd = 0;
+        int i = 0;
+        while (i < tk.size()) {
+            String t = tk.get(i);
+            if (t.length() == 1 && Character.isLetter(t.charAt(0))) {
+                cmd = t.charAt(0);
+                i++;
+                if (cmd == 'Z' || cmd == 'z') { p.close(); cx = sx; cy = sy; continue; }
+            } else if (cmd == 0) {
+                break;
+            }
+            boolean rel = Character.isLowerCase(cmd);
+            char c = Character.toUpperCase(cmd);
+            try {
+                if (c == 'M' || c == 'L') {
+                    float x = Float.parseFloat(tk.get(i++));
+                    float y = Float.parseFloat(tk.get(i++));
+                    if (rel) { x += cx; y += cy; }
+                    if (c == 'M') { p.moveTo(x, y); sx = x; sy = y; cmd = rel ? 'l' : 'L'; }
+                    else p.lineTo(x, y);
+                    cx = x; cy = y;
+                } else if (c == 'H') {
+                    float x = Float.parseFloat(tk.get(i++));
+                    if (rel) x += cx;
+                    p.lineTo(x, cy); cx = x;
+                } else if (c == 'V') {
+                    float y = Float.parseFloat(tk.get(i++));
+                    if (rel) y += cy;
+                    p.lineTo(cx, y); cy = y;
+                } else if (c == 'C') {
+                    float x1 = Float.parseFloat(tk.get(i++));
+                    float y1 = Float.parseFloat(tk.get(i++));
+                    float x2 = Float.parseFloat(tk.get(i++));
+                    float y2 = Float.parseFloat(tk.get(i++));
+                    float x = Float.parseFloat(tk.get(i++));
+                    float y = Float.parseFloat(tk.get(i++));
+                    if (rel) { x1 += cx; y1 += cy; x2 += cx; y2 += cy; x += cx; y += cy; }
+                    p.cubicTo(x1, y1, x2, y2, x, y);
+                    cx = x; cy = y;
+                } else if (c == 'Q') {
+                    float x1 = Float.parseFloat(tk.get(i++));
+                    float y1 = Float.parseFloat(tk.get(i++));
+                    float x = Float.parseFloat(tk.get(i++));
+                    float y = Float.parseFloat(tk.get(i++));
+                    if (rel) { x1 += cx; y1 += cy; x += cx; y += cy; }
+                    p.quadTo(x1, y1, x, y);
+                    cx = x; cy = y;
+                } else {
+                    break;
+                }
+            } catch (Exception e) {
+                break;
+            }
+        }
+        return p;
+    }
+}
